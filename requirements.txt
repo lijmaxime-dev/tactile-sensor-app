@@ -1,0 +1,7 @@
+py3dcal==1.1.0
+streamlit
+torch
+opencv-python-headless
+matplotlib
+numpy
+pillow
