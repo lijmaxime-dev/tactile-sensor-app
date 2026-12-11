@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import zipfile
 import cv2
@@ -6,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 import py3DCal as p3d
-from py3DCal import models
+from py3DCal import datasets, models
 import streamlit as st
 import torch
 
@@ -15,28 +16,32 @@ st.title('Vision-Based Tactile Sensor: 3D Mapping & Event Emulation')
 
 
 @st.cache_resource
-def load_model():
+def load_digit_database_and_model():
   device = 'cuda' if torch.cuda.is_available() else 'cpu'
+  # Connect directly to Meta's official DIGIT calibration database
+  ds = datasets.DIGIT(root='./data', download=True)
+  D = ds.dataset_path
+  db_blank_path = f'{D}/blank_images/blank.png'
+  with open(f'{D}/annotations/metadata.json') as f:
+    db_px_per_mm = float(json.load(f)['px_per_mm'])
   pretrained = models.TouchNet(
       load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root='./data'
   )
-  return device, pretrained
+  return device, pretrained, db_blank_path, db_px_per_mm
 
 
-# Exact RGB mean & std of the DIGIT dataset's reference blank.png
-DIGIT_REF_MEAN = np.array([123.5, 116.8, 121.2], dtype=np.float32)
-DIGIT_REF_STD = np.array([42.0, 38.5, 41.0], dtype=np.float32)
-
-
-def match_digit_lighting(img_arr):
-  matched = np.zeros_like(img_arr, dtype=np.float32)
+def match_dataset_lighting(img_path, ref_blank_path, out_path):
+  """Exact lighting calibration from Section 6 of the Colab notebook."""
+  img = np.array(Image.open(img_path).convert('RGB'), dtype=np.float32)
+  ref = np.array(Image.open(ref_blank_path).convert('RGB'), dtype=np.float32)
+  matched = np.zeros_like(img)
   for c in range(3):
-    c_mean = img_arr[:, :, c].mean()
-    c_std = img_arr[:, :, c].std() + 1e-6
-    matched[:, :, c] = (img_arr[:, :, c] - c_mean) * (
-        DIGIT_REF_STD[c] / c_std
-    ) + DIGIT_REF_MEAN[c]
-  return np.clip(matched, 0, 255).astype(np.uint8)
+    img_mean, img_std = img[:, :, c].mean(), img[:, :, c].std() + 1e-6
+    ref_mean, ref_std = ref[:, :, c].mean(), ref[:, :, c].std()
+    matched[:, :, c] = (img[:, :, c] - img_mean) * (ref_std / img_std) + ref_mean
+  matched = np.clip(matched, 0, 255).astype(np.uint8)
+  Image.fromarray(matched).save(out_path)
+  return out_path
 
 
 def align_to_reference(curr_rgb, prev_rgb):
@@ -88,8 +93,8 @@ def get_centroid(mask_or_depth, is_mask=False):
   return int(cx), int(cy)
 
 
-with st.spinner('Loading TouchNet model...'):
-  device, pretrained = load_model()
+with st.spinner('Connecting to DIGIT database & loading TouchNet model...'):
+  device, pretrained, db_blank_path, db_px_per_mm = load_digit_database_and_model()
 
 col1, col2 = st.columns(2)
 with col1:
@@ -100,7 +105,8 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      'Blank Sensor Photo (Required)', type=['png', 'jpg', 'jpeg']
+      'Blank Sensor Photo (Optional — defaults to DIGIT database blank.png)',
+      type=['png', 'jpg', 'jpeg'],
   )
 
 ctrl1, ctrl2, ctrl3 = st.columns(3)
@@ -112,19 +118,28 @@ with ctrl2:
   )
 with ctrl3:
   px_per_mm = st.number_input(
-      'Scale (pixels per mm)', value=18.0, min_value=1.0, step=0.5
+      'Scale (pixels per mm)', value=db_px_per_mm, min_value=1.0, step=0.5
   )
 
-if pressed_files and blank_file:
+if pressed_files:
   target_size = (240, 320)
-  blank_pil = (
-      Image.open(blank_file)
-      .convert('RGB')
-      .resize(target_size, Image.Resampling.LANCZOS)
+  if blank_file is not None:
+    blank_pil = (
+        Image.open(blank_file)
+        .convert('RGB')
+        .resize(target_size, Image.Resampling.LANCZOS)
+    )
+    blank_pil.save('raw_user_blank.png')
+    my_blank = 'raw_user_blank.png'
+    blank_label = blank_file.name
+  else:
+    my_blank = db_blank_path
+    blank_label = 'DIGIT Database blank.png'
+
+  blank_arr = np.array(Image.open(my_blank).convert('RGB'), dtype=np.uint8)
+  norm_blank = match_dataset_lighting(
+      my_blank, db_blank_path, 'norm_blank.png'
   )
-  blank_arr = np.array(blank_pil, dtype=np.uint8)
-  norm_blank = match_digit_lighting(blank_arr.astype(np.float32))
-  Image.fromarray(norm_blank).save('temp_blank.png')
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -132,18 +147,19 @@ if pressed_files and blank_file:
       st.divider()
       st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
 
+      raw_press_path = f'raw_press_{idx}.png'
       pressed_pil = (
           Image.open(p_file)
           .convert('RGB')
           .resize(target_size, Image.Resampling.LANCZOS)
       )
+      pressed_pil.save(raw_press_path)
       pressed_arr = np.array(pressed_pil, dtype=np.uint8)
-      norm_press = match_digit_lighting(pressed_arr.astype(np.float32))
-      Image.fromarray(norm_press).save('temp_press.png')
 
-      depth = p3d.get_depthmap(
-          pretrained, 'temp_press.png', 'temp_blank.png', device
+      norm_press = match_dataset_lighting(
+          raw_press_path, db_blank_path, f'norm_press_{idx}.png'
       )
+      depth = p3d.get_depthmap(pretrained, norm_press, norm_blank, device)
       yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
       stem = os.path.splitext(p_file.name)[0].replace(' ', '_')
 
@@ -254,7 +270,7 @@ if pressed_files and blank_file:
         )
         fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
         ax[0].imshow(log_prev, cmap='gray')
-        ax[0].set_title(f'log(I(t - Δ))\n({blank_file.name})')
+        ax[0].set_title(f'log(I(t - Δ))\n({blank_label})')
         ax[0].axis('off')
 
         ax[1].imshow(log_curr, cmap='gray')
@@ -288,7 +304,7 @@ if pressed_files and blank_file:
         ax[0].axis('off')
 
         ax[1].imshow(blank_arr)
-        ax[1].set_title('Blank Photo')
+        ax[1].set_title(f'Blank ({blank_label})')
         ax[1].axis('off')
 
         ax[2].imshow(
@@ -306,9 +322,4 @@ if pressed_files and blank_file:
       data=zip_buffer.getvalue(),
       file_name='all_tactile_outputs.zip',
       mime='application/zip',
-  )
-elif pressed_files and not blank_file:
-  st.info(
-      'Please upload your Blank Sensor Photo on the right to start the'
-      ' reconstruction.'
   )
