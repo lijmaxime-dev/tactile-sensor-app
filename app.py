@@ -113,8 +113,10 @@ if pressed_files:
   target_size = (240, 320)
   blank_name = blank_file.name if blank_file else 'Neutral Fallback'
   if blank_file is not None:
-    blank_pil = Image.open(blank_file).convert('RGB').resize(
-        target_size, Image.Resampling.LANCZOS
+    blank_pil = (
+        Image.open(blank_file)
+        .convert('RGB')
+        .resize(target_size, Image.Resampling.LANCZOS)
     )
   else:
     blank_pil = Image.fromarray(np.full((320, 240, 3), 128, dtype=np.uint8))
@@ -129,8 +131,10 @@ if pressed_files:
       st.divider()
       st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
 
-      pressed_pil = Image.open(p_file).convert('RGB').resize(
-          target_size, Image.Resampling.LANCZOS
+      pressed_pil = (
+          Image.open(p_file)
+          .convert('RGB')
+          .resize(target_size, Image.Resampling.LANCZOS)
       )
       pressed_arr = np.array(pressed_pil, dtype=np.uint8)
       norm_press = match_lighting(pressed_arr.astype(np.float32), ref_arr)
@@ -143,36 +147,43 @@ if pressed_files:
       stem = os.path.splitext(p_file.name)[0].replace(' ', '_')
 
       tab1, tab2, tab3, tab4 = st.tabs([
-          '1. Raw Depth & 3D Surface',
+          '1. Original Photo, Depth & 3D Surface',
           '2. Noise-Isolated Depth (mm)',
           '3. Emulated Event Frame (4-Panel)',
           '4. RGB Diagnostic',
       ])
 
-      # --- TAB 1: Section 6 Raw Depth + Crosshair + 3D ---
+      # --- TAB 1: Original Photo + 2D Depth + 3D Surface ---
       with tab1:
         cx, cy = get_centroid(depth)
-        fig1 = plt.figure(figsize=(14, 5))
-        ax1 = fig1.add_subplot(1, 2, 1)
+        fig1 = plt.figure(figsize=(16, 4.8))
+
+        ax0 = fig1.add_subplot(1, 3, 1)
+        ax0.imshow(pressed_arr)
+        ax0.set_title(f'Original Sensor Photo\n({p_file.name})')
+        ax0.axis('off')
+
+        ax1 = fig1.add_subplot(1, 3, 2)
         im1 = ax1.imshow(depth, cmap=cmap_choice)
         ax1.plot([cx - 15, cx + 15], [cy, cy], color='white', linewidth=2)
         ax1.plot([cx, cx], [cy - 15, cy + 15], color='white', linewidth=2)
         ax1.set_title(
-            f'Contact Localization\nCentroid: ({cx} px, {cy} px) | Depth:'
+            f'2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:'
             f' {depth[cy, cx]:.2f} px'
         )
         ax1.axis('off')
         fig1.colorbar(im1, ax=ax1, label='Depth (pixels)', shrink=0.7)
 
-        ax2 = fig1.add_subplot(1, 2, 2, projection='3d')
+        ax2 = fig1.add_subplot(1, 3, 3, projection='3d')
         surf1 = ax2.plot_surface(
             xx, yy, depth, cmap=cmap_choice, edgecolor='none'
         )
-        ax2.set_title('Reconstructed 3D Contact Surface')
+        ax2.set_title('3D Contact Surface')
         ax2.set_xlabel('X (px)')
         ax2.set_ylabel('Y (px)')
         ax2.set_zlabel('Depth (px)')
         fig1.colorbar(surf1, ax=ax2, label='Depth (pixels)', shrink=0.5)
+
         plt.tight_layout()
         st.pyplot(fig1)
 
@@ -181,7 +192,7 @@ if pressed_files:
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
         plt.close(fig1)
 
-      # --- TAB 2: Section 7.1 Noise-Isolated Depth in mm ---
+      # --- TAB 2: Noise-Isolated Depth in mm ---
       with tab2:
         depth_mm = depth / px_per_mm
         contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
@@ -229,8 +240,73 @@ if pressed_files:
         ax2.set_zlabel('Depth (mm)')
         ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
         fig2.colorbar(surf2, ax=ax2, label='Depth (mm)', shrink=0.5)
+
         plt.tight_layout()
         st.pyplot(fig2)
 
         buf2 = io.BytesIO()
-        fig2.savefig(buf2, format='png', dpi=15)
+        fig2.savefig(buf2, format='png', dpi=150, bbox_inches='tight')
+        zf.writestr(f'{idx+1:02d}_{stem}_isolated_mm.png', buf2.getvalue())
+        plt.close(fig2)
+
+      # --- TAB 3: 4-Panel Emulated Event Frame ---
+      with tab3:
+        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
+            pressed_arr, blank_arr, c_th=c_th
+        )
+        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
+        ax[0].imshow(log_prev, cmap='gray')
+        ax[0].set_title(f'log(I(t - Δ))\n({blank_name})')
+        ax[0].axis('off')
+
+        ax[1].imshow(log_curr, cmap='gray')
+        ax[1].set_title(f'log(I(t))\n({p_file.name})')
+        ax[1].axis('off')
+
+        vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
+        ax[2].imshow(delta_t, cmap='gray', vmin=-vmax, vmax=vmax)
+        ax[2].set_title('δ(t) = log(I(t)) - log(I(t - Δ))')
+        ax[2].axis('off')
+
+        ax[3].imshow(event_frame)
+        ax[3].set_title(
+            f'Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)'
+        )
+        ax[3].axis('off')
+
+        plt.tight_layout()
+        st.pyplot(fig3)
+
+        buf3 = io.BytesIO()
+        fig3.savefig(buf3, format='png', dpi=150, bbox_inches='tight')
+        zf.writestr(f'{idx+1:02d}_{stem}_event_4panel.png', buf3.getvalue())
+        plt.close(fig3)
+
+      # --- TAB 4: RGB Difference Diagnostic ---
+      with tab4:
+        diff_img = cv2.absdiff(pressed_arr, blank_arr)
+        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f'Pressed: {p_file.name}')
+        ax[0].axis('off')
+
+        ax[1].imshow(blank_arr)
+        ax[1].set_title('Blank Photo')
+        ax[1].axis('off')
+
+        ax[2].imshow(
+            np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
+        )
+        ax[2].set_title('RGB Difference (Amplified x3)')
+        ax[2].axis('off')
+
+        plt.tight_layout()
+        st.pyplot(fig4)
+        plt.close(fig4)
+
+  st.sidebar.download_button(
+      label='Download All Outputs (ZIP)',
+      data=zip_buffer.getvalue(),
+      file_name='all_tactile_outputs.zip',
+      mime='application/zip',
+  )
