@@ -233,4 +233,4 @@ if pressed_files:
         st.pyplot(fig2)
 
         buf2 = io.BytesIO()
-        fig2.savefig(buf2, format='png', dpi=15
+        fig2.savefig(buf2, format='png', dpi=15)
