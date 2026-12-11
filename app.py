@@ -18,7 +18,6 @@ st.title('Vision-Based Tactile Sensor: 3D Mapping & Event Emulation')
 @st.cache_resource
 def load_digit_database_and_model():
   device = 'cuda' if torch.cuda.is_available() else 'cpu'
-  # Connect directly to Meta's official DIGIT calibration database
   ds = datasets.DIGIT(root='./data', download=True)
   D = ds.dataset_path
   db_blank_path = f'{D}/blank_images/blank.png'
@@ -30,18 +29,25 @@ def load_digit_database_and_model():
   return device, pretrained, db_blank_path, db_px_per_mm
 
 
-def match_dataset_lighting(img_path, ref_blank_path, out_path):
-  """Exact lighting calibration from Section 6 of the Colab notebook."""
-  img = np.array(Image.open(img_path).convert('RGB'), dtype=np.float32)
-  ref = np.array(Image.open(ref_blank_path).convert('RGB'), dtype=np.float32)
-  matched = np.zeros_like(img)
+def calibrate_pair_to_digit_lighting(pressed_arr, user_blank_arr, db_blank_path):
+  """Maps ANY sensor's LED lighting onto the DIGIT reference lighting using a shared affine color transfer from the blank frame."""
+  ref = np.array(Image.open(db_blank_path).convert('RGB'), dtype=np.float32)
+  p_float = pressed_arr.astype(np.float32)
+  b_float = user_blank_arr.astype(np.float32)
+
+  cal_press = np.zeros_like(p_float)
+  cal_blank = np.zeros_like(b_float)
   for c in range(3):
-    img_mean, img_std = img[:, :, c].mean(), img[:, :, c].std() + 1e-6
-    ref_mean, ref_std = ref[:, :, c].mean(), ref[:, :, c].std()
-    matched[:, :, c] = (img[:, :, c] - img_mean) * (ref_std / img_std) + ref_mean
-  matched = np.clip(matched, 0, 255).astype(np.uint8)
-  Image.fromarray(matched).save(out_path)
-  return out_path
+    b_mean, b_std = b_float[:, :, c].mean(), b_float[:, :, c].std() + 1e-6
+    r_mean, r_std = ref[:, :, c].mean(), ref[:, :, c].std()
+    scale = r_std / b_std
+    cal_blank[:, :, c] = (b_float[:, :, c] - b_mean) * scale + r_mean
+    cal_press[:, :, c] = (p_float[:, :, c] - b_mean) * scale + r_mean
+
+  return (
+      np.clip(cal_press, 0, 255).astype(np.uint8),
+      np.clip(cal_blank, 0, 255).astype(np.uint8),
+  )
 
 
 def align_to_reference(curr_rgb, prev_rgb):
@@ -105,7 +111,7 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      'Blank Sensor Photo (Optional — defaults to DIGIT database blank.png)',
+      'Blank Sensor Photo (Upload matching blank for custom LED lighting)',
       type=['png', 'jpg', 'jpeg'],
   )
 
@@ -129,17 +135,14 @@ if pressed_files:
         .convert('RGB')
         .resize(target_size, Image.Resampling.LANCZOS)
     )
-    blank_pil.save('raw_user_blank.png')
-    my_blank = 'raw_user_blank.png'
+    blank_arr = np.array(blank_pil, dtype=np.uint8)
     blank_label = blank_file.name
   else:
-    my_blank = db_blank_path
+    blank_arr = np.array(
+        Image.open(db_blank_path).convert('RGB').resize(target_size, Image.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
     blank_label = 'DIGIT Database blank.png'
-
-  blank_arr = np.array(Image.open(my_blank).convert('RGB'), dtype=np.uint8)
-  norm_blank = match_dataset_lighting(
-      my_blank, db_blank_path, 'norm_blank.png'
-  )
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -147,19 +150,28 @@ if pressed_files:
       st.divider()
       st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
 
-      raw_press_path = f'raw_press_{idx}.png'
       pressed_pil = (
           Image.open(p_file)
           .convert('RGB')
           .resize(target_size, Image.Resampling.LANCZOS)
       )
-      pressed_pil.save(raw_press_path)
       pressed_arr = np.array(pressed_pil, dtype=np.uint8)
 
-      norm_press = match_dataset_lighting(
-          raw_press_path, db_blank_path, f'norm_press_{idx}.png'
+      # Align pressed photo to blank photo so custom lighting differences cancel cleanly
+      aligned_press = (
+          align_to_reference(pressed_arr, blank_arr)
+          if blank_file is not None
+          else pressed_arr
       )
-      depth = p3d.get_depthmap(pretrained, norm_press, norm_blank, device)
+      cal_press, cal_blank = calibrate_pair_to_digit_lighting(
+          aligned_press, blank_arr, db_blank_path
+      )
+      Image.fromarray(cal_press).save(f'norm_press_{idx}.png')
+      Image.fromarray(cal_blank).save('norm_blank.png')
+
+      depth = p3d.get_depthmap(
+          pretrained, f'norm_press_{idx}.png', 'norm_blank.png', device
+      )
       yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
       stem = os.path.splitext(p_file.name)[0].replace(' ', '_')
 
@@ -297,9 +309,9 @@ if pressed_files:
         plt.close(fig3)
 
       with tab4:
-        diff_img = cv2.absdiff(pressed_arr, blank_arr)
+        diff_img = cv2.absdiff(aligned_press, blank_arr)
         fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
-        ax[0].imshow(pressed_arr)
+        ax[0].imshow(aligned_press)
         ax[0].set_title(f'Pressed: {p_file.name}')
         ax[0].axis('off')
 
