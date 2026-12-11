@@ -1,25 +1,26 @@
+import io
+import os
+import zipfile
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 import py3DCal as p3d
-from py3DCal import datasets, models
+from py3DCal import models
 import streamlit as st
 import torch
 
 st.set_page_config(page_title='Vision-Based Tactile Sensor', layout='wide')
-st.title('Vision-Based Tactile Sensor: 3D Mapping')
+st.title('Vision-Based Tactile Sensor: 3D Mapping & Event Emulation')
 
 
 @st.cache_resource
-def load_model_and_blank():
+def load_model():
   device = 'cuda' if torch.cuda.is_available() else 'cpu'
-  ds = datasets.DIGIT(root='./data', download=True)
-  default_blank_path = f'{ds.dataset_path}/blank_images/blank.png'
   pretrained = models.TouchNet(
       load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root='./data'
   )
-  return device, default_blank_path, pretrained
+  return device, pretrained
 
 
 def match_lighting(img_arr, ref_arr):
@@ -31,76 +32,205 @@ def match_lighting(img_arr, ref_arr):
   return np.clip(matched, 0, 255).astype(np.uint8)
 
 
-with st.spinner('Loading TouchNet model (runs once)...'):
-  device, default_blank_path, pretrained = load_model_and_blank()
+def align_to_reference(curr_rgb, prev_rgb):
+  curr_gray = cv2.cvtColor(curr_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+  prev_gray = cv2.cvtColor(prev_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+  warp_matrix = np.eye(2, 3, dtype=np.float32)
+  criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5)
+  try:
+    _, warp_matrix = cv2.findTransformECC(
+        prev_gray, curr_gray, warp_matrix, cv2.MOTION_TRANSLATION, criteria
+    )
+    return cv2.warpAffine(
+        curr_rgb,
+        warp_matrix,
+        (prev_rgb.shape[1], prev_rgb.shape[0]),
+        flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+  except cv2.error:
+    return curr_rgb
 
-col1, col2 = st.columns(2)
-with col1:
-  pressed_file = st.file_uploader(
-      'Pressed Sensor Photo', type=['png', 'jpg', 'jpeg']
-  )
-with col2:
-  blank_file = st.file_uploader(
-      'Blank Sensor Photo (Optional)', type=['png', 'jpg', 'jpeg']
-  )
 
-c_th = st.slider(
-    'Event Threshold (c_th)',
-    min_value=0.01,
-    max_value=0.20,
-    value=0.075,
-    step=0.005,
-)
-
-if pressed_file is not None:
-  target_size = (240, 320)
-  pressed_pil = Image.open(pressed_file).convert('RGB').resize(target_size)
-  blank_pil = (
-      Image.open(blank_file).convert('RGB').resize(target_size)
-      if blank_file is not None
-      else Image.open(default_blank_path).convert('RGB')
-  )
-
-  ref_arr = np.array(
-      Image.open(default_blank_path).convert('RGB'), dtype=np.float32
-  )
-  norm_press = match_lighting(np.array(pressed_pil, dtype=np.float32), ref_arr)
-  norm_blank = match_lighting(np.array(blank_pil, dtype=np.float32), ref_arr)
-
-  Image.fromarray(norm_press).save('temp_press.png')
-  Image.fromarray(norm_blank).save('temp_blank.png')
-
-  depth = p3d.get_depthmap(pretrained, 'temp_press.png', 'temp_blank.png', device)
-
-  # 2D & 3D Depth Plot
-  yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
-  fig = plt.figure(figsize=(10, 4))
-  ax1 = fig.add_subplot(1, 2, 1)
-  ax1.imshow(depth, cmap='viridis')
-  ax1.set_title('2D Depth Map')
-  ax1.axis('off')
-
-  ax2 = fig.add_subplot(1, 2, 2, projection='3d')
-  ax2.plot_surface(xx, yy, depth, cmap='viridis', edgecolor='none')
-  ax2.set_title('3D Contact Surface')
-  plt.tight_layout()
-
-  # Event Frame
-  I_curr = np.array(pressed_pil, dtype=np.float32).mean(axis=2)
-  I_prev = np.array(blank_pil, dtype=np.float32).mean(axis=2)
-  delta_t = np.log(I_curr + 1.0) - np.log(I_prev + 1.0)
+def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
+  aligned_curr = align_to_reference(curr_rgb, prev_rgb)
+  I_curr = aligned_curr.astype(np.float32).mean(axis=2)
+  I_prev = prev_rgb.astype(np.float32).mean(axis=2)
+  log_I_curr = np.log(I_curr + eps)
+  log_I_prev = np.log(I_prev + eps)
+  delta_t = log_I_curr - log_I_prev
   delta_t -= np.median(delta_t)
-
   event_frame = np.full(
       (delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8
   )
-  event_frame[delta_t > c_th] = [0, 0, 255]
-  event_frame[delta_t < -c_th] = [255, 0, 0]
+  event_frame[delta_t > c_th] = [0, 0, 255]  # ON (+c_th) -> Blue
+  event_frame[delta_t < -c_th] = [255, 0, 0]  # OFF (-c_th) -> Red
+  return log_I_curr, log_I_prev, delta_t, event_frame
 
-  out1, out2 = st.columns([2, 1])
-  with out1:
-    st.subheader('2D Depth & 3D Surface Reconstruction')
-    st.pyplot(fig)
-  with out2:
-    st.subheader('Emulated Event Frame')
-    st.image(event_frame, use_container_width=True)
+
+def get_centroid(mask_or_depth, is_mask=False):
+  if not is_mask:
+    thresh = mask_or_depth.max() * 0.2
+    binary_mask = (mask_or_depth > thresh).astype(np.uint8) * 255
+  else:
+    binary_mask = mask_or_depth
+  M = cv2.moments(binary_mask)
+  if M['m00'] != 0:
+    return int(M['m10'] / M['m00']), int(M['m01'] / M['m00'])
+  cy, cx = np.unravel_index(np.argmax(mask_or_depth), mask_or_depth.shape)
+  return int(cx), int(cy)
+
+
+with st.spinner('Loading TouchNet model...'):
+  device, pretrained = load_model()
+
+# --- Top Controls ---
+col1, col2 = st.columns(2)
+with col1:
+  pressed_files = st.file_uploader(
+      'Pressed Sensor Photos (Select one or multiple)',
+      type=['png', 'jpg', 'jpeg'],
+      accept_multiple_files=True,
+  )
+with col2:
+  blank_file = st.file_uploader(
+      'Blank Sensor Photo (Recommended)', type=['png', 'jpg', 'jpeg']
+  )
+
+ctrl1, ctrl2, ctrl3 = st.columns(3)
+with ctrl1:
+  c_th = st.slider('Event Threshold (c_th)', 0.01, 0.20, 0.075, 0.005)
+with ctrl2:
+  cmap_choice = st.selectbox(
+      'Colormap', ['viridis', 'magma', 'inferno', 'turbo'], index=0
+  )
+with ctrl3:
+  px_per_mm = st.number_input(
+      'Scale (pixels per mm)', value=18.0, min_value=1.0, step=0.5
+  )
+
+if pressed_files:
+  target_size = (240, 320)
+  blank_name = blank_file.name if blank_file else 'Neutral Fallback'
+  if blank_file is not None:
+    blank_pil = Image.open(blank_file).convert('RGB').resize(
+        target_size, Image.Resampling.LANCZOS
+    )
+  else:
+    blank_pil = Image.fromarray(np.full((320, 240, 3), 128, dtype=np.uint8))
+
+  blank_arr = np.array(blank_pil, dtype=np.uint8)
+  ref_arr = blank_arr.astype(np.float32)
+  Image.fromarray(blank_arr).save('temp_blank.png')
+
+  zip_buffer = io.BytesIO()
+  with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for idx, p_file in enumerate(pressed_files):
+      st.divider()
+      st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
+
+      pressed_pil = Image.open(p_file).convert('RGB').resize(
+          target_size, Image.Resampling.LANCZOS
+      )
+      pressed_arr = np.array(pressed_pil, dtype=np.uint8)
+      norm_press = match_lighting(pressed_arr.astype(np.float32), ref_arr)
+      Image.fromarray(norm_press).save('temp_press.png')
+
+      depth = p3d.get_depthmap(
+          pretrained, 'temp_press.png', 'temp_blank.png', device
+      )
+      yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
+      stem = os.path.splitext(p_file.name)[0].replace(' ', '_')
+
+      tab1, tab2, tab3, tab4 = st.tabs([
+          '1. Raw Depth & 3D Surface',
+          '2. Noise-Isolated Depth (mm)',
+          '3. Emulated Event Frame (4-Panel)',
+          '4. RGB Diagnostic',
+      ])
+
+      # --- TAB 1: Section 6 Raw Depth + Crosshair + 3D ---
+      with tab1:
+        cx, cy = get_centroid(depth)
+        fig1 = plt.figure(figsize=(14, 5))
+        ax1 = fig1.add_subplot(1, 2, 1)
+        im1 = ax1.imshow(depth, cmap=cmap_choice)
+        ax1.plot([cx - 15, cx + 15], [cy, cy], color='white', linewidth=2)
+        ax1.plot([cx, cx], [cy - 15, cy + 15], color='white', linewidth=2)
+        ax1.set_title(
+            f'Contact Localization\nCentroid: ({cx} px, {cy} px) | Depth:'
+            f' {depth[cy, cx]:.2f} px'
+        )
+        ax1.axis('off')
+        fig1.colorbar(im1, ax=ax1, label='Depth (pixels)', shrink=0.7)
+
+        ax2 = fig1.add_subplot(1, 2, 2, projection='3d')
+        surf1 = ax2.plot_surface(
+            xx, yy, depth, cmap=cmap_choice, edgecolor='none'
+        )
+        ax2.set_title('Reconstructed 3D Contact Surface')
+        ax2.set_xlabel('X (px)')
+        ax2.set_ylabel('Y (px)')
+        ax2.set_zlabel('Depth (px)')
+        fig1.colorbar(surf1, ax=ax2, label='Depth (pixels)', shrink=0.5)
+        plt.tight_layout()
+        st.pyplot(fig1)
+
+        buf1 = io.BytesIO()
+        fig1.savefig(buf1, format='png', dpi=150, bbox_inches='tight')
+        zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
+        plt.close(fig1)
+
+      # --- TAB 2: Section 7.1 Noise-Isolated Depth in mm ---
+      with tab2:
+        depth_mm = depth / px_per_mm
+        contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
+            np.uint8
+        ) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cleaned_mask
+        )
+        if num_labels > 1:
+          largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
+              np.uint8
+          )
+        isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
+        icx, icy = get_centroid(cleaned_mask, is_mask=True)
+
+        fig2 = plt.figure(figsize=(14, 5))
+        ax1 = fig2.add_subplot(1, 2, 1)
+        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
+        ax1.plot(
+            [icx - 15, icx + 15],
+            [icy, icy],
+            color='white',
+            linewidth=2,
+            label='Centroid',
+        )
+        ax1.plot([icx, icx], [icy - 15, icy + 15], color='white', linewidth=2)
+        ax1.set_title(
+            f'Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:'
+            f' {isolated_mm[icy, icx]:.2f} mm'
+        )
+        ax1.axis('off')
+        ax1.legend(loc='upper right')
+        fig2.colorbar(im2, ax=ax1, label='Depth (mm)', shrink=0.7)
+
+        ax2 = fig2.add_subplot(1, 2, 2, projection='3d')
+        surf2 = ax2.plot_surface(
+            xx, yy, isolated_mm, cmap=cmap_choice, edgecolor='none'
+        )
+        ax2.set_title('Isolated 3D Probing Profile')
+        ax2.set_xlabel('X (px)')
+        ax2.set_ylabel('Y (px)')
+        ax2.set_zlabel('Depth (mm)')
+        ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
+        fig2.colorbar(surf2, ax=ax2, label='Depth (mm)', shrink=0.5)
+        plt.tight_layout()
+        st.pyplot(fig2)
+
+        buf2 = io.BytesIO()
+        fig2.savefig(buf2, format='png', dpi=15
