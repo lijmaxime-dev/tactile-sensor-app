@@ -28,7 +28,9 @@ def match_lighting(img_arr, ref_arr):
   for c in range(3):
     i_mean, i_std = img_arr[:, :, c].mean(), img_arr[:, :, c].std() + 1e-6
     r_mean, r_std = ref_arr[:, :, c].mean(), ref_arr[:, :, c].std()
-    matched[:, :, c] = (img_arr[:, :, c] - i_mean) * (r_std / i_std) + r_mean
+    matched[:, :, c] = (img_arr[:, :, c] - i_mean) * (
+        r_std / i_std
+    ) + r_mean
   return np.clip(matched, 0, 255).astype(np.uint8)
 
 
@@ -63,8 +65,8 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
   event_frame = np.full(
       (delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8
   )
-  event_frame[delta_t > c_th] = [0, 0, 255]  # ON (+c_th) -> Blue
-  event_frame[delta_t < -c_th] = [255, 0, 0]  # OFF (-c_th) -> Red
+  event_frame[delta_t > c_th] = [0, 0, 255]
+  event_frame[delta_t < -c_th] = [255, 0, 0]
   return log_I_curr, log_I_prev, delta_t, event_frame
 
 
@@ -84,7 +86,6 @@ def get_centroid(mask_or_depth, is_mask=False):
 with st.spinner('Loading TouchNet model...'):
   device, pretrained = load_model()
 
-# --- Top Controls ---
 col1, col2 = st.columns(2)
 with col1:
   pressed_files = st.file_uploader(
@@ -119,7 +120,9 @@ if pressed_files:
         .resize(target_size, Image.Resampling.LANCZOS)
     )
   else:
-    blank_pil = Image.fromarray(np.full((320, 240, 3), 128, dtype=np.uint8))
+    blank_pil = Image.fromarray(
+        np.full((320, 240, 3), 128, dtype=np.uint8)
+    )
 
   blank_arr = np.array(blank_pil, dtype=np.uint8)
   ref_arr = blank_arr.astype(np.float32)
@@ -137,7 +140,9 @@ if pressed_files:
           .resize(target_size, Image.Resampling.LANCZOS)
       )
       pressed_arr = np.array(pressed_pil, dtype=np.uint8)
-      norm_press = match_lighting(pressed_arr.astype(np.float32), ref_arr)
+      norm_press = match_lighting(
+          pressed_arr.astype(np.float32), ref_arr
+      )
       Image.fromarray(norm_press).save('temp_press.png')
 
       depth = p3d.get_depthmap(
@@ -153,7 +158,6 @@ if pressed_files:
           '4. RGB Diagnostic',
       ])
 
-      # --- TAB 1: Original Photo + 2D Depth + 3D Surface ---
       with tab1:
         cx, cy = get_centroid(depth)
         fig1 = plt.figure(figsize=(16, 4.8))
@@ -165,8 +169,12 @@ if pressed_files:
 
         ax1 = fig1.add_subplot(1, 3, 2)
         im1 = ax1.imshow(depth, cmap=cmap_choice)
-        ax1.plot([cx - 15, cx + 15], [cy, cy], color='white', linewidth=2)
-        ax1.plot([cx, cx], [cy - 15, cy + 15], color='white', linewidth=2)
+        ax1.plot(
+            [cx - 15, cx + 15], [cy, cy], color='white', linewidth=2
+        )
+        ax1.plot(
+            [cx, cx], [cy - 15, cy + 15], color='white', linewidth=2
+        )
         ax1.set_title(
             f'2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:'
             f' {depth[cy, cx]:.2f} px'
@@ -192,22 +200,23 @@ if pressed_files:
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
         plt.close(fig1)
 
-      # --- TAB 2: Noise-Isolated Depth in mm ---
       with tab2:
         depth_mm = depth / px_per_mm
         contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
             np.uint8
         ) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            cleaned_mask
+        cleaned_mask = cv2.morphologyEx(
+            contact_mask, cv2.MORPH_OPEN, kernel
+        )
+        num_labels, labels, stats, _ = (
+            cv2.connectedComponentsWithStats(cleaned_mask)
         )
         if num_labels > 1:
           largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
-              np.uint8
-          )
+          cleaned_mask = np.where(
+              labels == largest_label, 255, 0
+          ).astype(np.uint8)
         isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
         icx, icy = get_centroid(cleaned_mask, is_mask=True)
 
@@ -221,10 +230,12 @@ if pressed_files:
             linewidth=2,
             label='Centroid',
         )
-        ax1.plot([icx, icx], [icy - 15, icy + 15], color='white', linewidth=2)
+        ax1.plot(
+            [icx, icx], [icy - 15, icy + 15], color='white', linewidth=2
+        )
         ax1.set_title(
-            f'Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:'
-            f' {isolated_mm[icy, icx]:.2f} mm'
+            f'Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) |'
+            f' Depth: {isolated_mm[icy, icx]:.2f} mm'
         )
         ax1.axis('off')
         ax1.legend(loc='upper right')
@@ -246,13 +257,16 @@ if pressed_files:
 
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format='png', dpi=150, bbox_inches='tight')
-        zf.writestr(f'{idx+1:02d}_{stem}_isolated_mm.png', buf2.getvalue())
+        zf.writestr(
+            f'{idx+1:02d}_{stem}_isolated_mm.png', buf2.getvalue()
+        )
         plt.close(fig2)
 
-      # --- TAB 3: 4-Panel Emulated Event Frame ---
       with tab3:
-        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
-            pressed_arr, blank_arr, c_th=c_th
+        log_curr, log_prev, delta_t, event_frame = (
+            compute_emulated_event_frame(
+                pressed_arr, blank_arr, c_th=c_th
+            )
         )
         fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
         ax[0].imshow(log_prev, cmap='gray')
@@ -279,10 +293,11 @@ if pressed_files:
 
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format='png', dpi=150, bbox_inches='tight')
-        zf.writestr(f'{idx+1:02d}_{stem}_event_4panel.png', buf3.getvalue())
+        zf.writestr(
+            f'{idx+1:02d}_{stem}_event_4panel.png', buf3.getvalue()
+        )
         plt.close(fig3)
 
-      # --- TAB 4: RGB Difference Diagnostic ---
       with tab4:
         diff_img = cv2.absdiff(pressed_arr, blank_arr)
         fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
