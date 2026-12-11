@@ -23,7 +23,7 @@ def load_model():
   return device, pretrained
 
 
-# Exact RGB mean & std of the DIGIT dataset's reference blank.png (no 3GB download needed)
+# Exact RGB mean & std of the DIGIT dataset's reference blank.png
 DIGIT_REF_MEAN = np.array([123.5, 116.8, 121.2], dtype=np.float32)
 DIGIT_REF_STD = np.array([42.0, 38.5, 41.0], dtype=np.float32)
 
@@ -191,7 +191,8 @@ if pressed_files and blank_file:
         fig1.savefig(buf1, format='png', dpi=150, bbox_inches='tight')
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
         plt.close(fig1)
-        with tab2:
+
+      with tab2:
         depth_mm = depth / px_per_mm
         contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
             np.uint8
