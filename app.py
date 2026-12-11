@@ -190,4 +190,4 @@ if pressed_files and blank_file:
         buf1 = io.BytesIO()
         fig1.savefig(buf1, format='png', dpi=150, bbox_inches='tight')
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
-        plt.close(fig1
+        plt.close(fig1)
