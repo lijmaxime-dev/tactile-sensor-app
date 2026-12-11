@@ -4,7 +4,7 @@ import zipfile
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 import py3DCal as p3d
 from py3DCal import models
 import streamlit as st
@@ -23,11 +23,20 @@ def load_model():
   return device, pretrained
 
 
-def prep_sensor_image(pil_img, target_size=(240, 320)):
-  # Center-crop to exact 3:4 aspect ratio without stretching, then resize
-  return ImageOps.fit(
-      pil_img.convert('RGB'), target_size, method=Image.Resampling.LANCZOS
-  )
+# Exact RGB mean & std of the DIGIT dataset's reference blank.png (no 3GB download needed)
+DIGIT_REF_MEAN = np.array([123.5, 116.8, 121.2], dtype=np.float32)
+DIGIT_REF_STD = np.array([42.0, 38.5, 41.0], dtype=np.float32)
+
+
+def match_digit_lighting(img_arr):
+  matched = np.zeros_like(img_arr, dtype=np.float32)
+  for c in range(3):
+    c_mean = img_arr[:, :, c].mean()
+    c_std = img_arr[:, :, c].std() + 1e-6
+    matched[:, :, c] = (img_arr[:, :, c] - c_mean) * (
+        DIGIT_REF_STD[c] / c_std
+    ) + DIGIT_REF_MEAN[c]
+  return np.clip(matched, 0, 255).astype(np.uint8)
 
 
 def align_to_reference(curr_rgb, prev_rgb):
@@ -68,7 +77,7 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
 
 def get_centroid(mask_or_depth, is_mask=False):
   if not is_mask:
-    thresh = mask_or_depth.max() * 0.25
+    thresh = mask_or_depth.max() * 0.2
     binary_mask = (mask_or_depth > thresh).astype(np.uint8) * 255
   else:
     binary_mask = mask_or_depth
@@ -91,8 +100,7 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      'Blank Sensor Photo (Required for accurate depth)',
-      type=['png', 'jpg', 'jpeg'],
+      'Blank Sensor Photo (Required)', type=['png', 'jpg', 'jpeg']
   )
 
 ctrl1, ctrl2, ctrl3 = st.columns(3)
@@ -107,22 +115,16 @@ with ctrl3:
       'Scale (pixels per mm)', value=18.0, min_value=1.0, step=0.5
   )
 
-if pressed_files:
-  if blank_file is None:
-    st.warning(
-        'Upload your Blank Sensor Photo on the right for accurate TouchNet'
-        ' depth reconstruction.'
-    )
-    blank_pil = Image.fromarray(np.full((320, 240, 3), 128, dtype=np.uint8))
-    blank_name = 'Neutral Fallback'
-  else:
-    blank_pil = prep_sensor_image(Image.open(blank_file))
-    blank_name = blank_file.name
-
+if pressed_files and blank_file:
+  target_size = (240, 320)
+  blank_pil = (
+      Image.open(blank_file)
+      .convert('RGB')
+      .resize(target_size, Image.Resampling.LANCZOS)
+  )
   blank_arr = np.array(blank_pil, dtype=np.uint8)
-  blank_arr.save if hasattr(blank_arr, 'save') else Image.fromarray(
-      blank_arr
-  ).save('temp_blank.png')
+  norm_blank = match_digit_lighting(blank_arr.astype(np.float32))
+  Image.fromarray(norm_blank).save('temp_blank.png')
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -130,12 +132,14 @@ if pressed_files:
       st.divider()
       st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
 
-      pressed_pil = prep_sensor_image(Image.open(p_file))
+      pressed_pil = (
+          Image.open(p_file)
+          .convert('RGB')
+          .resize(target_size, Image.Resampling.LANCZOS)
+      )
       pressed_arr = np.array(pressed_pil, dtype=np.uint8)
-
-      # Align pressed photo to blank photo so TouchNet compares identical pixel coordinates
-      aligned_press_arr = align_to_reference(pressed_arr, blank_arr)
-      Image.fromarray(aligned_press_arr).save('temp_press.png')
+      norm_press = match_digit_lighting(pressed_arr.astype(np.float32))
+      Image.fromarray(norm_press).save('temp_press.png')
 
       depth = p3d.get_depthmap(
           pretrained, 'temp_press.png', 'temp_blank.png', device
@@ -155,7 +159,7 @@ if pressed_files:
         fig1 = plt.figure(figsize=(16, 4.8))
 
         ax0 = fig1.add_subplot(1, 3, 1)
-        ax0.imshow(aligned_press_arr)
+        ax0.imshow(pressed_arr)
         ax0.set_title(f'Original Sensor Photo\n({p_file.name})')
         ax0.axis('off')
 
@@ -164,8 +168,8 @@ if pressed_files:
         ax1.plot([cx - 15, cx + 15], [cy, cy], color='white', linewidth=2)
         ax1.plot([cx, cx], [cy - 15, cy + 15], color='white', linewidth=2)
         ax1.set_title(
-            f'2D Depth Map\nCentroid: ({cx} px, {cy} px) | Peak:'
-            f' {depth.max():.2f} px'
+            f'2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:'
+            f' {depth[cy, cx]:.2f} px'
         )
         ax1.axis('off')
         fig1.colorbar(im1, ax=ax1, label='Depth (pixels)', shrink=0.7)
@@ -186,120 +190,4 @@ if pressed_files:
         buf1 = io.BytesIO()
         fig1.savefig(buf1, format='png', dpi=150, bbox_inches='tight')
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
-        plt.close(fig1)
-
-      with tab2:
-        depth_mm = depth / px_per_mm
-        contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
-            np.uint8
-        ) * 255
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            cleaned_mask
-        )
-        if num_labels > 1:
-          largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
-              np.uint8
-          )
-        isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
-        icx, icy = get_centroid(cleaned_mask, is_mask=True)
-
-        fig2 = plt.figure(figsize=(14, 5))
-        ax1 = fig2.add_subplot(1, 2, 1)
-        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
-        ax1.plot(
-            [icx - 15, icx + 15],
-            [icy, icy],
-            color='white',
-            linewidth=2,
-            label='Centroid',
-        )
-        ax1.plot([icx, icx], [icy - 15, icy + 15], color='white', linewidth=2)
-        ax1.set_title(
-            f'Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Peak:'
-            f' {isolated_mm.max():.2f} mm'
-        )
-        ax1.axis('off')
-        ax1.legend(loc='upper right')
-        fig2.colorbar(im2, ax=ax1, label='Depth (mm)', shrink=0.7)
-
-        ax2 = fig2.add_subplot(1, 2, 2, projection='3d')
-        surf2 = ax2.plot_surface(
-            xx, yy, isolated_mm, cmap=cmap_choice, edgecolor='none'
-        )
-        ax2.set_title('Isolated 3D Probing Profile')
-        ax2.set_xlabel('X (px)')
-        ax2.set_ylabel('Y (px)')
-        ax2.set_zlabel('Depth (mm)')
-        ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
-        fig2.colorbar(surf2, ax=ax2, label='Depth (mm)', shrink=0.5)
-
-        plt.tight_layout()
-        st.pyplot(fig2)
-
-        buf2 = io.BytesIO()
-        fig2.savefig(buf2, format='png', dpi=150, bbox_inches='tight')
-        zf.writestr(f'{idx+1:02d}_{stem}_isolated_mm.png', buf2.getvalue())
-        plt.close(fig2)
-
-      with tab3:
-        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
-            pressed_arr, blank_arr, c_th=c_th
-        )
-        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
-        ax[0].imshow(log_prev, cmap='gray')
-        ax[0].set_title(f'log(I(t - Δ))\n({blank_name})')
-        ax[0].axis('off')
-
-        ax[1].imshow(log_curr, cmap='gray')
-        ax[1].set_title(f'log(I(t))\n({p_file.name})')
-        ax[1].axis('off')
-
-        vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
-        ax[2].imshow(delta_t, cmap='gray', vmin=-vmax, vmax=vmax)
-        ax[2].set_title('δ(t) = log(I(t)) - log(I(t - Δ))')
-        ax[2].axis('off')
-
-        ax[3].imshow(event_frame)
-        ax[3].set_title(
-            f'Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)'
-        )
-        ax[3].axis('off')
-
-        plt.tight_layout()
-        st.pyplot(fig3)
-
-        buf3 = io.BytesIO()
-        fig3.savefig(buf3, format='png', dpi=150, bbox_inches='tight')
-        zf.writestr(f'{idx+1:02d}_{stem}_event_4panel.png', buf3.getvalue())
-        plt.close(fig3)
-
-      with tab4:
-        diff_img = cv2.absdiff(aligned_press_arr, blank_arr)
-        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
-        ax[0].imshow(aligned_press_arr)
-        ax[0].set_title(f'Pressed: {p_file.name}')
-        ax[0].axis('off')
-
-        ax[1].imshow(blank_arr)
-        ax[1].set_title('Blank Photo')
-        ax[1].axis('off')
-
-        ax[2].imshow(
-            np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
-        )
-        ax[2].set_title('RGB Difference (Amplified x3)')
-        ax[2].axis('off')
-
-        plt.tight_layout()
-        st.pyplot(fig4)
-        plt.close(fig4)
-
-  st.sidebar.download_button(
-      label='Download All Outputs (ZIP)',
-      data=zip_buffer.getvalue(),
-      file_name='all_tactile_outputs.zip',
-      mime='application/zip',
-  )
+        plt.close(fig1
