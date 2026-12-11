@@ -191,3 +191,123 @@ if pressed_files and blank_file:
         fig1.savefig(buf1, format='png', dpi=150, bbox_inches='tight')
         zf.writestr(f'{idx+1:02d}_{stem}_raw_3d.png', buf1.getvalue())
         plt.close(fig1)
+        with tab2:
+        depth_mm = depth / px_per_mm
+        contact_mask = (depth_mm > depth_mm.max() * 0.30).astype(
+            np.uint8
+        ) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cleaned_mask
+        )
+        if num_labels > 1:
+          largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
+              np.uint8
+          )
+        isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
+        icx, icy = get_centroid(cleaned_mask, is_mask=True)
+
+        fig2 = plt.figure(figsize=(14, 5))
+        ax1 = fig2.add_subplot(1, 2, 1)
+        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
+        ax1.plot(
+            [icx - 15, icx + 15],
+            [icy, icy],
+            color='white',
+            linewidth=2,
+            label='Centroid',
+        )
+        ax1.plot([icx, icx], [icy - 15, icy + 15], color='white', linewidth=2)
+        ax1.set_title(
+            f'Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:'
+            f' {isolated_mm[icy, icx]:.2f} mm'
+        )
+        ax1.axis('off')
+        ax1.legend(loc='upper right')
+        fig2.colorbar(im2, ax=ax1, label='Depth (mm)', shrink=0.7)
+
+        ax2 = fig2.add_subplot(1, 2, 2, projection='3d')
+        surf2 = ax2.plot_surface(
+            xx, yy, isolated_mm, cmap=cmap_choice, edgecolor='none'
+        )
+        ax2.set_title('Isolated 3D Probing Profile')
+        ax2.set_xlabel('X (px)')
+        ax2.set_ylabel('Y (px)')
+        ax2.set_zlabel('Depth (mm)')
+        ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
+        fig2.colorbar(surf2, ax=ax2, label='Depth (mm)', shrink=0.5)
+
+        plt.tight_layout()
+        st.pyplot(fig2)
+
+        buf2 = io.BytesIO()
+        fig2.savefig(buf2, format='png', dpi=150, bbox_inches='tight')
+        zf.writestr(f'{idx+1:02d}_{stem}_isolated_mm.png', buf2.getvalue())
+        plt.close(fig2)
+
+      with tab3:
+        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
+            pressed_arr, blank_arr, c_th=c_th
+        )
+        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
+        ax[0].imshow(log_prev, cmap='gray')
+        ax[0].set_title(f'log(I(t - Δ))\n({blank_file.name})')
+        ax[0].axis('off')
+
+        ax[1].imshow(log_curr, cmap='gray')
+        ax[1].set_title(f'log(I(t))\n({p_file.name})')
+        ax[1].axis('off')
+
+        vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
+        ax[2].imshow(delta_t, cmap='gray', vmin=-vmax, vmax=vmax)
+        ax[2].set_title('δ(t) = log(I(t)) - log(I(t - Δ))')
+        ax[2].axis('off')
+
+        ax[3].imshow(event_frame)
+        ax[3].set_title(
+            f'Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)'
+        )
+        ax[3].axis('off')
+
+        plt.tight_layout()
+        st.pyplot(fig3)
+
+        buf3 = io.BytesIO()
+        fig3.savefig(buf3, format='png', dpi=150, bbox_inches='tight')
+        zf.writestr(f'{idx+1:02d}_{stem}_event_4panel.png', buf3.getvalue())
+        plt.close(fig3)
+
+      with tab4:
+        diff_img = cv2.absdiff(pressed_arr, blank_arr)
+        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f'Pressed: {p_file.name}')
+        ax[0].axis('off')
+
+        ax[1].imshow(blank_arr)
+        ax[1].set_title('Blank Photo')
+        ax[1].axis('off')
+
+        ax[2].imshow(
+            np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
+        )
+        ax[2].set_title('RGB Difference (Amplified x3)')
+        ax[2].axis('off')
+
+        plt.tight_layout()
+        st.pyplot(fig4)
+        plt.close(fig4)
+
+  st.sidebar.download_button(
+      label='Download All Outputs (ZIP)',
+      data=zip_buffer.getvalue(),
+      file_name='all_tactile_outputs.zip',
+      mime='application/zip',
+  )
+elif pressed_files and not blank_file:
+  st.info(
+      'Please upload your Blank Sensor Photo on the right to start the'
+      ' reconstruction.'
+  )
