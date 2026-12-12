@@ -49,7 +49,7 @@ def load_digit_database_and_model():
     return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
 
-def find_best_matching_blank(pressed_arr, bg_library):
+def rank_blank_references(pressed_arr, bg_library):
     h, w, _ = pressed_arr.shape
     border_mask = np.ones((h, w), dtype=bool)
     border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
@@ -57,16 +57,14 @@ def find_best_matching_blank(pressed_arr, bg_library):
     p_border = pressed_arr[border_mask].astype(np.float32)
     p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
 
-    best_name, best_arr, best_score = None, None, float("inf")
+    matches = []
     for name, cand_arr in bg_library.items():
         c_border = cand_arr[border_mask].astype(np.float32)
         c_mean = cand_arr.astype(np.float32).mean(axis=(0, 1))
         score = np.mean((p_border - c_border) ** 2) + 0.5 * np.mean((p_mean - c_mean) ** 2)
-        if score < best_score:
-            best_score, best_name, best_arr = score, name, cand_arr
+        matches.append((name, cand_arr, float(np.sqrt(score))))
 
-    visual_distance = np.sqrt(best_score)
-    return best_name, best_arr, visual_distance
+    return sorted(matches, key=lambda match: match[2])
 
 
 def calibrate_pair_to_digit_lighting(pressed_arr, ref_blank_arr, db_blank_path):
@@ -167,7 +165,11 @@ for idx, blank_file in enumerate(blank_files):
     except (OSError, ValueError) as exc:
         st.error(f"Could not read blank reference '{blank_file.name}': {exc}")
 
-with st.expander(f"View Reference Blank Library ({len(reference_library)} blanks loaded)"):
+st.metric("Blank references available for matching", len(reference_library))
+with st.expander(
+    f"View Reference Blank Library ({len(reference_library)} blanks loaded)",
+    expanded=True,
+):
     cols = st.columns(5)
     for idx, (b_name, b_arr) in enumerate(reference_library.items()):
         with cols[idx % 5]:
@@ -193,9 +195,14 @@ if pressed_files:
                 dtype=np.uint8,
             )
 
-            matched_name, blank_arr, visual_distance = find_best_matching_blank(
-                pressed_arr, reference_library
-            )
+            ranked_matches = rank_blank_references(pressed_arr, reference_library)
+            if not ranked_matches:
+                st.error(
+                    "No blank references are available. Upload blank sensor photos "
+                    "or add images to the bgs/ folder."
+                )
+                st.stop()
+            matched_name, blank_arr, visual_distance = ranked_matches[0]
             blank_label = (
                 f"Auto-matched: {matched_name} "
                 f"(visual distance {visual_distance:.1f}; lower is better)"
@@ -203,6 +210,18 @@ if pressed_files:
 
             st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
             st.caption(f"Reference Background: **{blank_label}**")
+            st.dataframe(
+                [
+                    {
+                        "Rank": rank,
+                        "Reference blank": name,
+                        "Visual distance (lower is better)": round(distance, 2),
+                    }
+                    for rank, (name, _, distance) in enumerate(ranked_matches, start=1)
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
 
             aligned_press = align_to_reference(pressed_arr, blank_arr)
             cal_press, cal_blank = calibrate_pair_to_digit_lighting(
