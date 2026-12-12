@@ -151,6 +151,12 @@ with col2:
         type=["png", "jpg", "jpeg"],
     )
 
+with st.expander(f"View Reference Blank Library ({len(bg_library)} blanks loaded)"):
+    cols = st.columns(5)
+    for idx, (b_name, b_arr) in enumerate(bg_library.items()):
+        with cols[idx % 5]:
+            st.image(b_arr, caption=b_name, use_container_width=True)
+
 ctrl1, ctrl2, ctrl3 = st.columns(3)
 with ctrl1:
     c_th = st.slider("Event Threshold (c_th)", 0.01, 0.20, 0.075, 0.005)
