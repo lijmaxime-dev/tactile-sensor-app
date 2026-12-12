@@ -14,9 +14,7 @@ from py3DCal import datasets, models
 import streamlit as st
 import torch
 
-st.set_page_config(
-    page_title="Vision-Based Tactile Sensor", layout="wide"
-)
+st.set_page_config(page_title="Vision-Based Tactile Sensor", layout="wide")
 st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
 
@@ -26,17 +24,13 @@ def load_digit_database_and_model():
   ds = datasets.DIGIT(root="./data", download=True)
   D = ds.dataset_path
   db_blank_path = f"{D}/blank_images/blank.png"
-
   with open(f"{D}/annotations/metadata.json") as f:
     db_px_per_mm = float(json.load(f)["px_per_mm"])
-
   pretrained = models.TouchNet(
       load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
   )
-
   target_size = (240, 320)
   bg_library = {}
-
   if os.path.exists(db_blank_path):
     with Image.open(db_blank_path) as img:
       bg_library["DIGIT_Official_blank.png"] = np.array(
@@ -44,7 +38,6 @@ def load_digit_database_and_model():
           dtype=np.uint8,
       )
 
-  # Automatically pull official Sparsh DIGIT backgrounds (bg_0.jpg .. bg_18.jpg) if bgs/ is empty/sparse
   os.makedirs("bgs", exist_ok=True)
   if len(glob.glob("bgs/*.*")) < 3:
     subprocess.run(
@@ -68,37 +61,31 @@ def load_digit_database_and_model():
           shell=True,
           check=False,
       )
-      for bg_p in sorted(
-          glob.glob("/tmp/sparsh_data/digitv1/Object-Slide/bgs/*.*")
-      ):
-        shutil.copy(bg_p, f"bgs/{os.path.basename(bg_p)}")
+    for bg_p in sorted(
+        glob.glob("/tmp/sparsh_data/digitv1/Object-Slide/bgs/*.*")
+    ):
+      shutil.copy(bg_p, f"bgs/{os.path.basename(bg_p)}")
 
   for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
     if p.lower().endswith((".png", ".jpg", ".jpeg")):
       try:
         with Image.open(p) as img:
           arr = np.array(
-              img.convert("RGB").resize(
-                  target_size, Image.Resampling.LANCZOS
-              ),
+              img.convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
               dtype=np.uint8,
           )
           bg_library[os.path.basename(p)] = arr
       except Exception:
         continue
-
   return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
 
 def find_best_matching_blank(pressed_arr, bg_library):
   h, w, _ = pressed_arr.shape
   border_mask = np.ones((h, w), dtype=bool)
-  border_mask[
-      int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)
-  ] = False
+  border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
   p_border = pressed_arr[border_mask].astype(np.float32)
   p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
-
   best_name, best_arr, best_score = None, None, float("inf")
   for name, cand_arr in bg_library.items():
     c_border = cand_arr[border_mask].astype(np.float32)
@@ -108,28 +95,23 @@ def find_best_matching_blank(pressed_arr, bg_library):
     )
     if score < best_score:
       best_score, best_name, best_arr = score, name, cand_arr
-
   rmse = np.sqrt(best_score)
   similarity_pct = max(0.0, min(100.0, 100.0 * (1.0 - rmse / 128.0)))
   return best_name, best_arr, similarity_pct
 
 
 def calibrate_pair_to_digit_lighting(pressed_arr, ref_blank_arr, db_blank_path):
-  canonical = np.array(
-      Image.open(db_blank_path).convert("RGB"), dtype=np.float32
-  )
+  canonical = np.array(Image.open(db_blank_path).convert("RGB"), dtype=np.float32)
   p_float = pressed_arr.astype(np.float32)
   b_float = ref_blank_arr.astype(np.float32)
   cal_press = np.zeros_like(p_float)
   cal_blank = np.zeros_like(b_float)
-
   for c in range(3):
     b_mean, b_std = b_float[:, :, c].mean(), b_float[:, :, c].std() + 1e-6
     r_mean, r_std = canonical[:, :, c].mean(), canonical[:, :, c].std()
     scale = r_std / b_std
     cal_blank[:, :, c] = (b_float[:, :, c] - b_mean) * scale + r_mean
     cal_press[:, :, c] = (p_float[:, :, c] - b_mean) * scale + r_mean
-
   return (
       np.clip(cal_press, 0, 255).astype(np.uint8),
       np.clip(cal_blank, 0, 255).astype(np.uint8),
@@ -164,10 +146,7 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
   log_I_prev = np.log(I_prev + eps)
   delta_t = log_I_curr - log_I_prev
   delta_t -= np.median(delta_t)
-
-  event_frame = np.full(
-      (delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8
-  )
+  event_frame = np.full((delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8)
   event_frame[delta_t > c_th] = [0, 0, 255]
   event_frame[delta_t < -c_th] = [255, 0, 0]
   return log_I_curr, log_I_prev, delta_t, event_frame
@@ -175,22 +154,18 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
 
 def get_centroid(mask_or_depth, is_mask=False):
   if not is_mask:
-    thresh = mask_or_depth.max() * 0.2
+    thresh = mask_or_depth.max() * 0.20
     binary_mask = (mask_or_depth > thresh).astype(np.uint8) * 255
   else:
     binary_mask = mask_or_depth
   M = cv2.moments(binary_mask)
   if M["m00"] != 0:
     return int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
-  cy, cx = np.unravel_index(
-      np.argmax(mask_or_depth), mask_or_depth.shape
-  )
+  cy, cx = np.unravel_index(np.argmax(mask_or_depth), mask_or_depth.shape)
   return int(cx), int(cy)
 
 
-with st.spinner(
-    "Connecting to DIGIT database & indexing reference blanks..."
-):
+with st.spinner("Connecting to DIGIT database & indexing reference blanks..."):
   (
       device,
       pretrained,
@@ -208,16 +183,11 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      (
-          f"Custom Blank Photo (Optional — auto-matches {len(bg_library)}"
-          " reference blanks if empty)"
-      ),
+      f"Custom Blank Photo (Optional — auto-matches {len(bg_library)} reference blanks if empty)",
       type=["png", "jpg", "jpeg"],
   )
 
-with st.expander(
-    f"View Reference Blank Library ({len(bg_library)} blanks loaded)"
-):
+with st.expander(f"View Reference Blank Library ({len(bg_library)} blanks loaded)"):
   if st.button("Reload Blank Library"):
     st.cache_resource.clear()
     st.rerun()
@@ -267,9 +237,7 @@ if pressed_files:
         matched_name, blank_arr, sim_pct = find_best_matching_blank(
             pressed_arr, bg_library
         )
-        blank_label = (
-            f"Auto-Matched: {matched_name} ({sim_pct:.1f}% match)"
-        )
+        blank_label = f"Auto-Matched: {matched_name} ({sim_pct:.1f}% match)"
 
       st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
       st.caption(f"Reference Background: **{blank_label}**")
@@ -307,12 +275,8 @@ if pressed_files:
 
         ax1 = fig1.add_subplot(1, 3, 2)
         im1 = ax1.imshow(depth, cmap=cmap_choice)
-        ax1.plot(
-            [cx - 15, cx + 15], [cy, cy], color="white", linewidth=2
-        )
-        ax1.plot(
-            [cx, cx], [cy - 15, cy + 15], color="white", linewidth=2
-        )
+        ax1.plot([cx - 15, cx + 15], [cy, cy], color="white", linewidth=2)
+        ax1.plot([cx, cx], [cy - 15, cy + 15], color="white", linewidth=2)
         ax1.set_title(
             f"2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:"
             f" {depth[cy, cx]:.2f} px"
@@ -321,9 +285,7 @@ if pressed_files:
         fig1.colorbar(im1, ax=ax1, label="Depth (pixels)", shrink=0.7)
 
         ax2 = fig1.add_subplot(1, 3, 3, projection="3d")
-        surf1 = ax2.plot_surface(
-            xx, yy, depth, cmap=cmap_choice, edgecolor="none"
-        )
+        surf1 = ax2.plot_surface(xx, yy, depth, cmap=cmap_choice, edgecolor="none")
         ax2.set_title("3D Contact Surface")
         ax2.set_xlabel("X (px)")
         ax2.set_ylabel("Y (px)")
@@ -332,7 +294,6 @@ if pressed_files:
 
         plt.tight_layout()
         st.pyplot(fig1)
-
         buf1 = io.BytesIO()
         fig1.savefig(buf1, format="png", dpi=150, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_raw_3d.png", buf1.getvalue())
@@ -340,21 +301,17 @@ if pressed_files:
 
       with tab2:
         depth_mm = depth / px_per_mm
-        contact_mask = (
-            depth_mm > depth_mm.max() * 0.30
-        ).astype(np.uint8) * 255
+        contact_mask = (depth_mm > depth_mm.max() * 0.20).astype(np.uint8) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        cleaned_mask = cv2.morphologyEx(
-            contact_mask, cv2.MORPH_OPEN, kernel
-        )
+        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
             cleaned_mask
         )
         if num_labels > 1:
           largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-          cleaned_mask = np.where(
-              labels == largest_label, 255, 0
-          ).astype(np.uint8)
+          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
+              np.uint8
+          )
         isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
         icx, icy = get_centroid(cleaned_mask, is_mask=True)
 
@@ -368,9 +325,7 @@ if pressed_files:
             linewidth=2,
             label="Centroid",
         )
-        ax1.plot(
-            [icx, icx], [icy - 15, icy + 15], color="white", linewidth=2
-        )
+        ax1.plot([icx, icx], [icy - 15, icy + 15], color="white", linewidth=2)
         ax1.set_title(
             f"Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:"
             f" {isolated_mm[icy, icx]:.2f} mm"
@@ -392,7 +347,6 @@ if pressed_files:
 
         plt.tight_layout()
         st.pyplot(fig2)
-
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format="png", dpi=150, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
@@ -406,30 +360,23 @@ if pressed_files:
         ax[0].imshow(log_prev, cmap="gray")
         ax[0].set_title(f"log(I(t - Δ))\n({blank_label})")
         ax[0].axis("off")
-
         ax[1].imshow(log_curr, cmap="gray")
         ax[1].set_title(f"log(I(t))\n({p_file.name})")
         ax[1].axis("off")
-
         vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
         ax[2].imshow(delta_t, cmap="gray", vmin=-vmax, vmax=vmax)
         ax[2].set_title("δ(t) = log(I(t)) - log(I(t - Δ))")
         ax[2].axis("off")
-
         ax[3].imshow(event_frame)
         ax[3].set_title(
             f"Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)"
         )
         ax[3].axis("off")
-
         plt.tight_layout()
         st.pyplot(fig3)
-
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format="png", dpi=150, bbox_inches="tight")
-        zf.writestr(
-            f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue()
-        )
+        zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
         plt.close(fig3)
 
       with tab4:
@@ -438,18 +385,14 @@ if pressed_files:
         ax[0].imshow(aligned_press)
         ax[0].set_title(f"Pressed: {p_file.name}")
         ax[0].axis("off")
-
         ax[1].imshow(blank_arr)
         ax[1].set_title(f"Matched Blank\n({blank_label})")
         ax[1].axis("off")
-
         ax[2].imshow(
             np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
         )
-        ax2.set_title if False else None
         ax[2].set_title("RGB Difference (Amplified x3)")
         ax[2].axis("off")
-
         plt.tight_layout()
         st.pyplot(fig4)
         plt.close(fig4)
