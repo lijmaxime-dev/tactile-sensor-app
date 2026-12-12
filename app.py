@@ -36,11 +36,15 @@ def load_digit_database_and_model():
             candidate_paths.append((os.path.basename(p), p))
 
     for name, path in candidate_paths:
-        arr = np.array(
-            Image.open(path).convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
-            dtype=np.uint8,
-        )
-        bg_library[name] = arr
+        try:
+            with Image.open(path) as img:
+                arr = np.array(
+                    img.convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
+                    dtype=np.uint8,
+                )
+            bg_library[name] = arr
+        except Exception:
+            continue
 
     return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
