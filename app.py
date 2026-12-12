@@ -42,7 +42,7 @@ def load_digit_database_and_model():
                     img.convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
                     dtype=np.uint8,
                 )
-            bg_library[name] = arr
+                bg_library[name] = arr
         except Exception:
             continue
 
@@ -309,6 +309,7 @@ if pressed_files:
                 vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
                 ax[2].imshow(delta_t, cmap="gray", vmin=-vmax, vmax=vmax)
                 ax[2].set_title("δ(t) = log(I(t)) - log(I(t - Δ))")
+                ax2.axis("off") if hasattr(ax2, "axis") else None
                 ax[2].axis("off")
 
                 ax[3].imshow(event_frame)
