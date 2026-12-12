@@ -1,3 +1,4 @@
+import glob
 import io
 import json
 import os
@@ -26,20 +27,176 @@ def load_digit_database_and_model():
   pretrained = models.TouchNet(
       load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root='./data'
   )
-  return device, pretrained, db_blank_path, db_px_per_mm
+
+  # Build background reference library: official DIGIT blank + any bgs/*.jpg|png (e.g. Sparsh bg_0..bg_18)
+  target_size = (240, 320)
+  bg_library = {}
+  candidate_paths = [('DIGIT_Official_blank.png', db_blank_path)]
+  for p in sorted(glob.glob('bgs/*.*')):
+    if p.lower().endswith(('.png', '.jpg', '.jpeg')):
+      candidate_paths.append((os.path.basename(p), p))
+
+  for name, path in candidate_paths:
+    arr = np.array(
+        Image.open(path).convert('RGB').resize(target_size, Image.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
+    bg_library[name] = arr
+
+  return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
 
-def calibrate_pair_to_digit_lighting(pressed_arr, user_blank_arr, db_blank_path):
-  """Maps ANY sensor's LED lighting onto the DIGIT reference lighting using a shared affine color transfer from the blank frame."""
-  ref = np.array(Image.open(db_blank_path).convert('RGB'), dtype=np.float32)
+def find_best_matching_blank(pressed_arr, bg_library):
+  """Behind-the-scenes matching: compares untouched border ring & RGB tone against all known DIGIT blanks."""
+  h, w, _ = pressed_arr.shape
+  border_mask = np.ones((h, w), dtype=bool)
+  # Mask out central 60% where probe contact typically occurs; compare outer 20% border ring
+  border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
+
+  p_border = pressed_arr[border_mask].astype(np.float32)
+  p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
+
+  best_name = None
+  best_arr = None
+  best_score = float('inf')
+
+  for name, cand_arr in bg_library.items():
+    c_border = cand_arr[border_mask].astype(np.float32)
+    c_mean = cand_arr.astype(np.float32).mean(axis=(0, 1))
+    # Combined border structural MSE + global RGB LED balance distance
+    border_mse = np.mean((p_border - c_border) ** 2)
+    color_dist = np.mean((p_mean - c_mean) ** 2)
+    score = border_mse + 0.5 * color_dist
+    if score < best_score:
+      best_score = score
+      best_name = name
+      best_arr = cand_arr
+
+  # Convert MSE to an intuitive 0-100% similarity score
+  rmse = np.sqrt(best_score)
+  similarity_pct = max(0.0, min(100.0, 100.0 * (1.0 - rmse / 128.0)))
+  return best_name, best_arr, similarity_pct
+
+
+def calibrate_pair_to_digit_lighting(pressed_arr, ref_blank_arr, db_blank_path):
+  """Maps matched sensor lighting onto TouchNet's canonical DIGIT color space using a shared blank transform."""
+  canonical = np.array(Image.open(db_blank_path).convert('RGB'), dtype=np.float32)
   p_float = pressed_arr.astype(np.float32)
-  b_float = user_blank_arr.astype(np.float32)
+  b_float = ref_blank_arr.astype(np.float32)
 
   cal_press = np.zeros_like(p_float)
   cal_blank = np.zeros_like(b_float)
   for c in range(3):
     b_mean, b_std = b_float[:, :, c].mean(), b_float[:, :, c].std() + 1e-6
-    r_mean, r_std = ref[:, :, c].mean(), ref[:, :, c].std()
+    r_mean, r_std = canonical[:, :, c].mean(), canonical[:, :, c].std()
+    scale = r_std / b_std
+    cal_blank[:, :, c] = (b_float[:, :, c] - b_mean) * scale + r_mean
+    cal_press[:, :, c] = (p_float[:, :, c] - b_mean) * scale + r_mean
+
+  return (
+      np.clip(cal_press, 0, 255).astype(np.uint8),
+      np.clip(cal_blank, 0, 255).astype(np.uint8),
+  )
+
+
+def align_to_reference(curr_rgb, prev_rgb):
+  curr_gray = cv2.cvtColor(curr_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+  prev_gray = cv2.cvtColor(prev_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+  warp_matrix = np.eye(2, 3, dtype=np.float32)
+  criteria = (cv2.TERM_CRITERIA_EPS | cv2.
+
+cat << 'EOF' > /tmp/tactile-fix/app.py
+import glob
+import io
+import json
+import os
+import zipfile
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
+from PIL import Image
+import py3DCal as p3d
+from py3DCal import datasets, models
+import streamlit as st
+import torch
+
+st.set_page_config(page_title='Vision-Based Tactile Sensor', layout='wide')
+st.title('Vision-Based Tactile Sensor: 3D Mapping & Event Emulation')
+
+
+@st.cache_resource
+def load_digit_database_and_model():
+  device = 'cuda' if torch.cuda.is_available() else 'cpu'
+  ds = datasets.DIGIT(root='./data', download=True)
+  D = ds.dataset_path
+  db_blank_path = f'{D}/blank_images/blank.png'
+  with open(f'{D}/annotations/metadata.json') as f:
+    db_px_per_mm = float(json.load(f)['px_per_mm'])
+  pretrained = models.TouchNet(
+      load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root='./data'
+  )
+
+  # Build background reference library: official DIGIT blank + any bgs/*.jpg|png (e.g. Sparsh bg_0..bg_18)
+  target_size = (240, 320)
+  bg_library = {}
+  candidate_paths = [('DIGIT_Official_blank.png', db_blank_path)]
+  for p in sorted(glob.glob('bgs/*.*')):
+    if p.lower().endswith(('.png', '.jpg', '.jpeg')):
+      candidate_paths.append((os.path.basename(p), p))
+
+  for name, path in candidate_paths:
+    arr = np.array(
+        Image.open(path).convert('RGB').resize(target_size, Image.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
+    bg_library[name] = arr
+
+  return device, pretrained, db_blank_path, db_px_per_mm, bg_library
+
+
+def find_best_matching_blank(pressed_arr, bg_library):
+  """Behind-the-scenes matching: compares untouched border ring & RGB tone against all known DIGIT blanks."""
+  h, w, _ = pressed_arr.shape
+  border_mask = np.ones((h, w), dtype=bool)
+  # Mask out central 60% where probe contact typically occurs; compare outer 20% border ring
+  border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
+
+  p_border = pressed_arr[border_mask].astype(np.float32)
+  p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
+
+  best_name = None
+  best_arr = None
+  best_score = float('inf')
+
+  for name, cand_arr in bg_library.items():
+    c_border = cand_arr[border_mask].astype(np.float32)
+    c_mean = cand_arr.astype(np.float32).mean(axis=(0, 1))
+    # Combined border structural MSE + global RGB LED balance distance
+    border_mse = np.mean((p_border - c_border) ** 2)
+    color_dist = np.mean((p_mean - c_mean) ** 2)
+    score = border_mse + 0.5 * color_dist
+    if score < best_score:
+      best_score = score
+      best_name = name
+      best_arr = cand_arr
+
+  # Convert MSE to an intuitive 0-100% similarity score
+  rmse = np.sqrt(best_score)
+  similarity_pct = max(0.0, min(100.0, 100.0 * (1.0 - rmse / 128.0)))
+  return best_name, best_arr, similarity_pct
+
+
+def calibrate_pair_to_digit_lighting(pressed_arr, ref_blank_arr, db_blank_path):
+  """Maps matched sensor lighting onto TouchNet's canonical DIGIT color space using a shared blank transform."""
+  canonical = np.array(Image.open(db_blank_path).convert('RGB'), dtype=np.float32)
+  p_float = pressed_arr.astype(np.float32)
+  b_float = ref_blank_arr.astype(np.float32)
+
+  cal_press = np.zeros_like(p_float)
+  cal_blank = np.zeros_like(b_float)
+  for c in range(3):
+    b_mean, b_std = b_float[:, :, c].mean(), b_float[:, :, c].std() + 1e-6
+    r_mean, r_std = canonical[:, :, c].mean(), canonical[:, :, c].std()
     scale = r_std / b_std
     cal_blank[:, :, c] = (b_float[:, :, c] - b_mean) * scale + r_mean
     cal_press[:, :, c] = (p_float[:, :, c] - b_mean) * scale + r_mean
@@ -99,8 +256,10 @@ def get_centroid(mask_or_depth, is_mask=False):
   return int(cx), int(cy)
 
 
-with st.spinner('Connecting to DIGIT database & loading TouchNet model...'):
-  device, pretrained, db_blank_path, db_px_per_mm = load_digit_database_and_model()
+with st.spinner('Connecting to DIGIT database & indexing reference blanks...'):
+  device, pretrained, db_blank_path, db_px_per_mm, bg_library = (
+      load_digit_database_and_model()
+  )
 
 col1, col2 = st.columns(2)
 with col1:
@@ -111,7 +270,8 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      'Blank Sensor Photo (Upload matching blank for custom LED lighting)',
+      f'Custom Blank Photo (Optional — auto-matches {len(bg_library)} reference'
+      ' blanks if empty)',
       type=['png', 'jpg', 'jpeg'],
   )
 
@@ -129,48 +289,47 @@ with ctrl3:
 
 if pressed_files:
   target_size = (240, 320)
+  user_blank_arr = None
   if blank_file is not None:
-    blank_pil = (
+    user_blank_arr = np.array(
         Image.open(blank_file)
         .convert('RGB')
-        .resize(target_size, Image.Resampling.LANCZOS)
-    )
-    blank_arr = np.array(blank_pil, dtype=np.uint8)
-    blank_label = blank_file.name
-  else:
-    blank_arr = np.array(
-        Image.open(db_blank_path).convert('RGB').resize(target_size, Image.Resampling.LANCZOS),
+        .resize(target_size, Image.Resampling.LANCZOS),
         dtype=np.uint8,
     )
-    blank_label = 'DIGIT Database blank.png'
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
     for idx, p_file in enumerate(pressed_files):
       st.divider()
-      st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
-
-      pressed_pil = (
+      pressed_arr = np.array(
           Image.open(p_file)
           .convert('RGB')
-          .resize(target_size, Image.Resampling.LANCZOS)
+          .resize(target_size, Image.Resampling.LANCZOS),
+          dtype=np.uint8,
       )
-      pressed_arr = np.array(pressed_pil, dtype=np.uint8)
 
-      # Align pressed photo to blank photo so custom lighting differences cancel cleanly
-      aligned_press = (
-          align_to_reference(pressed_arr, blank_arr)
-          if blank_file is not None
-          else pressed_arr
-      )
+      if user_blank_arr is not None:
+        blank_arr = user_blank_arr
+        blank_label = f'Custom: {blank_file.name}'
+      else:
+        matched_name, blank_arr, sim_pct = find_best_matching_blank(
+            pressed_arr, bg_library
+        )
+        blank_label = f'Auto-Matched: {matched_name} ({sim_pct:.1f}% match)'
+
+      st.subheader(f'({idx + 1}/{len(pressed_files)}) {p_file.name}')
+      st.caption(f'Reference Background: **{blank_label}**')
+
+      aligned_press = align_to_reference(pressed_arr, blank_arr)
       cal_press, cal_blank = calibrate_pair_to_digit_lighting(
           aligned_press, blank_arr, db_blank_path
       )
       Image.fromarray(cal_press).save(f'norm_press_{idx}.png')
-      Image.fromarray(cal_blank).save('norm_blank.png')
+      Image.fromarray(cal_blank).save(f'norm_blank_{idx}.png')
 
       depth = p3d.get_depthmap(
-          pretrained, f'norm_press_{idx}.png', 'norm_blank.png', device
+          pretrained, f'norm_press_{idx}.png', f'norm_blank_{idx}.png', device
       )
       yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
       stem = os.path.splitext(p_file.name)[0].replace(' ', '_')
@@ -316,7 +475,7 @@ if pressed_files:
         ax[0].axis('off')
 
         ax[1].imshow(blank_arr)
-        ax[1].set_title(f'Blank ({blank_label})')
+        ax[1].set_title(f'Matched Blank\n({blank_label})')
         ax[1].axis('off')
 
         ax[2].imshow(
