@@ -100,22 +100,16 @@ def find_best_matching_blank(pressed_arr, bg_library):
   return best_name, best_arr, similarity_pct
 
 
-def calibrate_pair_to_digit_lighting(pressed_arr, ref_blank_arr, db_blank_path):
-  canonical = np.array(Image.open(db_blank_path).convert("RGB"), dtype=np.float32)
-  p_float = pressed_arr.astype(np.float32)
-  b_float = ref_blank_arr.astype(np.float32)
-  cal_press = np.zeros_like(p_float)
-  cal_blank = np.zeros_like(b_float)
+def match_dataset_lighting_arr(img_arr, ref_blank_path):
+  """Exact match to Colab cell [17] match_dataset_lighting."""
+  img = img_arr.astype(np.float32)
+  ref = np.array(Image.open(ref_blank_path).convert("RGB"), dtype=np.float32)
+  matched = np.zeros_like(img)
   for c in range(3):
-    b_mean, b_std = b_float[:, :, c].mean(), b_float[:, :, c].std() + 1e-6
-    r_mean, r_std = canonical[:, :, c].mean(), canonical[:, :, c].std()
-    scale = r_std / b_std
-    cal_blank[:, :, c] = (b_float[:, :, c] - b_mean) * scale + r_mean
-    cal_press[:, :, c] = (p_float[:, :, c] - b_mean) * scale + r_mean
-  return (
-      np.clip(cal_press, 0, 255).astype(np.uint8),
-      np.clip(cal_blank, 0, 255).astype(np.uint8),
-  )
+    img_mean, img_std = img[:, :, c].mean(), img[:, :, c].std() + 1e-6
+    ref_mean, ref_std = ref[:, :, c].mean(), ref[:, :, c].std()
+    matched[:, :, c] = (img[:, :, c] - img_mean) * (ref_std / img_std) + ref_mean
+  return np.clip(matched, 0, 255).astype(np.uint8)
 
 
 def align_to_reference(curr_rgb, prev_rgb):
@@ -146,7 +140,9 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
   log_I_prev = np.log(I_prev + eps)
   delta_t = log_I_curr - log_I_prev
   delta_t -= np.median(delta_t)
-  event_frame = np.full((delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8)
+  event_frame = np.full(
+      (delta_t.shape[0], delta_t.shape[1], 3), 255, dtype=np.uint8
+  )
   event_frame[delta_t > c_th] = [0, 0, 255]
   event_frame[delta_t < -c_th] = [255, 0, 0]
   return log_I_curr, log_I_prev, delta_t, event_frame
@@ -154,7 +150,7 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
 
 def get_centroid(mask_or_depth, is_mask=False):
   if not is_mask:
-    thresh = mask_or_depth.max() * 0.20
+    thresh = mask_or_depth.max() * 0.2
     binary_mask = (mask_or_depth > thresh).astype(np.uint8) * 255
   else:
     binary_mask = mask_or_depth
@@ -183,11 +179,14 @@ with col1:
   )
 with col2:
   blank_file = st.file_uploader(
-      f"Custom Blank Photo (Optional — auto-matches {len(bg_library)} reference blanks if empty)",
+      f"Custom Blank Photo (Optional — auto-matches {len(bg_library)}"
+      " reference blanks if empty)",
       type=["png", "jpg", "jpeg"],
   )
 
-with st.expander(f"View Reference Blank Library ({len(bg_library)} blanks loaded)"):
+with st.expander(
+    f"View Reference Blank Library ({len(bg_library)} blanks loaded)"
+):
   if st.button("Reload Blank Library"):
     st.cache_resource.clear()
     st.rerun()
@@ -242,12 +241,11 @@ if pressed_files:
       st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
       st.caption(f"Reference Background: **{blank_label}**")
 
-      aligned_press = align_to_reference(pressed_arr, blank_arr)
-      cal_press, cal_blank = calibrate_pair_to_digit_lighting(
-          aligned_press, blank_arr, db_blank_path
-      )
-      Image.fromarray(cal_press).save(f"norm_press_{idx}.png")
-      Image.fromarray(cal_blank).save(f"norm_blank_{idx}.png")
+      # Exact Colab cell [17] lighting normalization (no pre-warp before TouchNet)
+      norm_press = match_dataset_lighting_arr(pressed_arr, db_blank_path)
+      norm_blank = match_dataset_lighting_arr(blank_arr, db_blank_path)
+      Image.fromarray(norm_press).save(f"norm_press_{idx}.png")
+      Image.fromarray(norm_blank).save(f"norm_blank_{idx}.png")
 
       depth = p3d.get_depthmap(
           pretrained,
@@ -285,7 +283,9 @@ if pressed_files:
         fig1.colorbar(im1, ax=ax1, label="Depth (pixels)", shrink=0.7)
 
         ax2 = fig1.add_subplot(1, 3, 3, projection="3d")
-        surf1 = ax2.plot_surface(xx, yy, depth, cmap=cmap_choice, edgecolor="none")
+        surf1 = ax2.plot_surface(
+            xx, yy, depth, cmap=cmap_choice, edgecolor="none"
+        )
         ax2.set_title("3D Contact Surface")
         ax2.set_xlabel("X (px)")
         ax2.set_ylabel("Y (px)")
@@ -300,8 +300,10 @@ if pressed_files:
         plt.close(fig1)
 
       with tab2:
+        # Exact Colab cell [20] noise isolation (0.30 threshold)
         depth_mm = depth / px_per_mm
-        contact_mask = (depth_mm > depth_mm.max() * 0.20).astype(np.uint8) * 255
+        noise_floor_mm = depth_mm.max() * 0.30
+        contact_mask = (depth_mm > noise_floor_mm).astype(np.uint8) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
@@ -323,7 +325,7 @@ if pressed_files:
             [icy, icy],
             color="white",
             linewidth=2,
-            label="Centroid",
+            label="Centroid (Center of Mass)",
         )
         ax1.plot([icx, icx], [icy - 15, icy + 15], color="white", linewidth=2)
         ax1.set_title(
@@ -380,9 +382,9 @@ if pressed_files:
         plt.close(fig3)
 
       with tab4:
-        diff_img = cv2.absdiff(aligned_press, blank_arr)
+        diff_img = cv2.absdiff(pressed_arr, blank_arr)
         fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
-        ax[0].imshow(aligned_press)
+        ax[0].imshow(pressed_arr)
         ax[0].set_title(f"Pressed: {p_file.name}")
         ax[0].axis("off")
         ax[1].imshow(blank_arr)
