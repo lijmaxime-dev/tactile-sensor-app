@@ -33,16 +33,28 @@ def load_digit_database_and_model():
   # --- AUTO-DOWNLOAD & EXTRACT bgs.tar.gz FROM GOOGLE DRIVE ---
   gdrive_file_id = "1iD0yhO-HLljJrSln4c7L257L8tDZEPBO"
   os.makedirs("bgs", exist_ok=True)
-  if (
-      gdrive_file_id != "1iD0yhO-HLljJrSln4c7L257L8tDZEPBO"
-      and len(glob.glob("bgs/*.*")) == 0
-  ):
+
+  # Check recursively if any images exist anywhere in bgs/
+  if len(glob.glob("bgs/**/*.*", recursive=True)) == 0:
     tar_path = "bgs.tar.gz"
     gdown.download(id=gdrive_file_id, output=tar_path, quiet=True)
     if os.path.exists(tar_path):
       with tarfile.open(tar_path, "r:gz") as tar:
         tar.extractall(path=".")
       os.remove(tar_path)
+
+      # Flatten nested bgs/bgs/ if it occurred
+      nested_dir = "bgs/bgs"
+      if os.path.exists(nested_dir):
+        for f in os.path.listdir(nested_dir):
+          src_file = os.path.join(nested_dir, f)
+          dst_file = os.path.join("bgs", f)
+          if os.path.isfile(src_file) and not os.path.exists(dst_file):
+            os.rename(src_file, dst_file)
+        try:
+          os.rmdir(nested_dir)
+        except Exception:
+          pass
 
   target_size = (240, 320)
   bg_library = {}
@@ -396,6 +408,7 @@ if pressed_files:
         ax[2].imshow(
             np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
         )
+        ax2.set_title("RGB Difference (Amplified x3)" if 'ax2' in locals() else "")
         ax[2].set_title("RGB Difference (Amplified x3)")
         ax[2].axis("off")
 
