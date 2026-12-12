@@ -31,10 +31,10 @@ def load_digit_database_and_model():
   )
 
   # --- AUTO-DOWNLOAD & EXTRACT bgs.tar.gz FROM GOOGLE DRIVE ---
-  gdrive_file_id = "PASTE_YOUR_GDRIVE_FILE_ID_HERE"
+  gdrive_file_id = "https://drive.google.com/drive/folders/19vs-5dSqakiJ96ykBdHbhDuc8EoYK0eg?usp=sharing"
   os.makedirs("bgs", exist_ok=True)
   if (
-      gdrive_file_id != "PASTE_YOUR_GDRIVE_FILE_ID_HERE"
+      gdrive_file_id != "https://drive.google.com/drive/folders/19vs-5dSqakiJ96ykBdHbhDuc8EoYK0eg?usp=sharing"
       and len(glob.glob("bgs/*.*")) == 0
   ):
     tar_path = "bgs.tar.gz"
