@@ -2,8 +2,10 @@ import glob
 import io
 import json
 import os
+import tarfile
 import zipfile
 import cv2
+import gdown
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
@@ -28,6 +30,20 @@ def load_digit_database_and_model():
       load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
   )
 
+  # --- AUTO-DOWNLOAD & EXTRACT bgs.tar.gz FROM GOOGLE DRIVE ---
+  gdrive_file_id = "PASTE_YOUR_GDRIVE_FILE_ID_HERE"
+  os.makedirs("bgs", exist_ok=True)
+  if (
+      gdrive_file_id != "PASTE_YOUR_GDRIVE_FILE_ID_HERE"
+      and len(glob.glob("bgs/*.*")) == 0
+  ):
+    tar_path = "bgs.tar.gz"
+    gdown.download(id=gdrive_file_id, output=tar_path, quiet=True)
+    if os.path.exists(tar_path):
+      with tarfile.open(tar_path, "r:gz") as tar:
+        tar.extractall(path=".")
+      os.remove(tar_path)
+
   target_size = (240, 320)
   bg_library = {}
 
@@ -38,7 +54,8 @@ def load_digit_database_and_model():
           dtype=np.uint8,
       )
 
-  for p in sorted(glob.glob("bgs/*.*")):
+  # Scan both bgs/ and any extracted subfolders
+  for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
     if p.lower().endswith((".png", ".jpg", ".jpeg")):
       try:
         with Image.open(p) as img:
