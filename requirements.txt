@@ -5,4 +5,5 @@ opencv-python-headless
 matplotlib
 numpy
 pillow
+plotly
 gdown
