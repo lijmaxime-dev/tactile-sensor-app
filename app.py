@@ -4,7 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import urllib.request
 import zipfile
 
 import cv2
@@ -21,6 +23,70 @@ st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
 TARGET_SIZE = (240, 320)  # (height, width) for NumPy arrays
 DEFAULT_PX_PER_MM = 18.0
+
+HF_BASE_URL = (
+    "https://huggingface.co/chocololololololoholic/tactile-touchnet-weights/"
+    "resolve/main"
+)
+HF_WEIGHTS_URL = f"{HF_BASE_URL}/digit_pretrained_weights.pth"
+HF_CALIB_URL = f"{HF_BASE_URL}/digit_calibration_data.tar.gz"
+
+LOCAL_WEIGHTS_PATH = "./weights/digit_pretrained_weights.pth"
+LOCAL_CALIB_ARCHIVE = "./data/digit_calibration_data.tar.gz"
+LOCAL_DATA_DIR = "./data"
+
+
+def _download_file(url: str, dest_path: str, label: str) -> str | None:
+  """Download a file from Hugging Face if not already saved locally."""
+  if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+    return dest_path
+  parent = os.path.dirname(dest_path)
+  if parent:
+    os.makedirs(parent, exist_ok=True)
+  try:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=180) as resp:
+      with open(dest_path, "wb") as f:
+        shutil.copyfileobj(resp, f)
+    return dest_path
+  except Exception as exc:
+    st.warning(f"Could not download {label} from Hugging Face ({exc}).")
+    return None
+
+
+def _ensure_calibration_data() -> tuple[str | None, str | None]:
+  """Download and extract digit_calibration_data.tar.gz from Hugging Face."""
+  blank_matches = glob.glob(
+      os.path.join(LOCAL_DATA_DIR, "**/blank_images/blank.png"), recursive=True
+  )
+  meta_matches = glob.glob(
+      os.path.join(LOCAL_DATA_DIR, "**/annotations/metadata.json"),
+      recursive=True,
+  )
+  if blank_matches and meta_matches:
+    return blank_matches[0], meta_matches[0]
+
+  archive_path = _download_file(
+      HF_CALIB_URL, LOCAL_CALIB_ARCHIVE, "calibration data"
+  )
+  if archive_path and os.path.exists(archive_path):
+    try:
+      with tarfile.open(archive_path, "r:gz") as tar:
+        tar.extractall(path=LOCAL_DATA_DIR)
+    except Exception as exc:
+      st.warning(f"Could not extract calibration data ({exc}).")
+
+  blank_matches = glob.glob(
+      os.path.join(LOCAL_DATA_DIR, "**/blank_images/blank.png"), recursive=True
+  )
+  meta_matches = glob.glob(
+      os.path.join(LOCAL_DATA_DIR, "**/annotations/metadata.json"),
+      recursive=True,
+  )
+  return (
+      blank_matches[0] if blank_matches else None,
+      meta_matches[0] if meta_matches else None,
+  )
 
 
 def _ensure_fallback_blank(blank_path: str) -> str:
@@ -43,30 +109,28 @@ def _ensure_fallback_blank(blank_path: str) -> str:
   return blank_path
 
 
-def _load_digit_dataset_safe(root: str = "./data"):
-  """Try local dataset first, then try downloading without crashing startup."""
-  for should_download in (False, True):
-    try:
-      return datasets.DIGIT(root=root, download=should_download)
-    except Exception as exc:
-      if should_download:
-        st.warning(
-            f"DIGIT dataset download unavailable ({exc}). Continuing with"
-            " local fallback blank and uploaded images."
-        )
-  return None
+def _load_digit_dataset_safe(root: str = LOCAL_DATA_DIR):
+  """Try local dataset first without hitting Zenodo."""
+  try:
+    return datasets.DIGIT(root=root, download=False)
+  except Exception:
+    return None
 
 
 def _try_load_local_checkpoint(model, device: str) -> bool:
-  """Load local TouchNet weights if present on disk."""
+  """Load Hugging Face or local TouchNet weights if available."""
+  ckpt_file = _download_file(
+      HF_WEIGHTS_URL, LOCAL_WEIGHTS_PATH, "TouchNet weights"
+  )
   candidates = [
+      ckpt_file,
       "./data/touchnet_digit.pth",
       "./data/touchnet_digit.pt",
       "./weights/touchnet_digit.pth",
       "./weights/touchnet_digit.pt",
   ]
   for ckpt_path in candidates:
-    if os.path.exists(ckpt_path):
+    if ckpt_path and os.path.exists(ckpt_path):
       try:
         state = torch.load(ckpt_path, map_location=device)
         if isinstance(state, dict) and "state_dict" in state:
@@ -80,44 +144,47 @@ def _try_load_local_checkpoint(model, device: str) -> bool:
 
 
 def _load_touchnet_safe(device: str):
-  """Initialize TouchNet without crashing if remote Zenodo weights return 403."""
-  pretrained_calls = [
+  """Initialize TouchNet using Hugging Face weights (avoids Zenodo 403)."""
+  for build_fn in (
       lambda: models.TouchNet(
-          load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
-      ),
-      lambda: models.TouchNet(
-          load_pretrained=True, sensor_type=p3d.SensorType.DIGIT
-      ),
-  ]
-  last_err = None
-  for build_fn in pretrained_calls:
-    try:
-      model = build_fn()
-      if hasattr(model, "to"):
-        model = model.to(device)
-      if hasattr(model, "eval"):
-        model.eval()
-      return model
-    except Exception as exc:
-      last_err = exc
-
-  st.warning(
-      f"Pretrained TouchNet weights unavailable ({last_err}). Using"
-      " local/fallback TouchNet weights."
-  )
-  fallback_calls = [
-      lambda: models.TouchNet(
-          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT, root="./data"
+          load_pretrained=False,
+          sensor_type=p3d.SensorType.DIGIT,
+          root=LOCAL_DATA_DIR,
       ),
       lambda: models.TouchNet(
           load_pretrained=False, sensor_type=p3d.SensorType.DIGIT
       ),
       lambda: models.TouchNet(),
-  ]
-  for build_fn in fallback_calls:
+  ):
     try:
       model = build_fn()
-      _try_load_local_checkpoint(model, device)
+      if _try_load_local_checkpoint(model, device):
+        if hasattr(model, "to"):
+          model = model.to(device)
+        if hasattr(model, "eval"):
+          model.eval()
+        return model
+    except Exception:
+      continue
+
+  # Fallback: uninitialized model if Hugging Face download failed
+  st.warning(
+      "Could not load TouchNet weights from Hugging Face. Using uninitialized"
+      " TouchNet fallback."
+  )
+  for build_fn in (
+      lambda: models.TouchNet(
+          load_pretrained=False,
+          sensor_type=p3d.SensorType.DIGIT,
+          root=LOCAL_DATA_DIR,
+      ),
+      lambda: models.TouchNet(
+          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT
+      ),
+      lambda: models.TouchNet(),
+  ):
+    try:
+      model = build_fn()
       if hasattr(model, "to"):
         model = model.to(device)
       if hasattr(model, "eval"):
@@ -126,7 +193,7 @@ def _load_touchnet_safe(device: str):
     except Exception:
       continue
 
-  raise RuntimeError(f"Could not initialize TouchNet: {last_err}")
+  raise RuntimeError("Could not initialize TouchNet.")
 
 
 @st.cache_resource
@@ -136,24 +203,40 @@ def load_digit_database_and_model():
   db_blank_path = fallback_blank
   db_px_per_mm = DEFAULT_PX_PER_MM
 
-  ds = _load_digit_dataset_safe(root="./data")
+  # 1. Try Hugging Face calibration archive first
+  cand_blank, cand_meta = _ensure_calibration_data()
+  if cand_blank and os.path.exists(cand_blank):
+    db_blank_path = cand_blank
+  if cand_meta and os.path.exists(cand_meta):
+    try:
+      with open(cand_meta, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+      if "px_per_mm" in meta and float(meta["px_per_mm"]) > 0:
+        db_px_per_mm = float(meta["px_per_mm"])
+    except Exception:
+      pass
+
+  # 2. Check local py3DCal dataset wrapper if present
+  ds = _load_digit_dataset_safe(root=LOCAL_DATA_DIR)
   if ds is not None and getattr(ds, "dataset_path", None):
     D = ds.dataset_path
-    cand_blank = os.path.join(D, "blank_images", "blank.png")
-    cand_meta = os.path.join(D, "annotations", "metadata.json")
-    if os.path.exists(cand_blank):
-      db_blank_path = cand_blank
-    if os.path.exists(cand_meta):
+    ds_blank = os.path.join(D, "blank_images", "blank.png")
+    ds_meta = os.path.join(D, "annotations", "metadata.json")
+    if os.path.exists(ds_blank):
+      db_blank_path = ds_blank
+    if os.path.exists(ds_meta):
       try:
-        with open(cand_meta, "r", encoding="utf-8") as f:
+        with open(ds_meta, "r", encoding="utf-8") as f:
           meta = json.load(f)
         if "px_per_mm" in meta and float(meta["px_per_mm"]) > 0:
           db_px_per_mm = float(meta["px_per_mm"])
       except Exception:
         pass
 
+  # 3. Load TouchNet model
   pretrained = _load_touchnet_safe(device)
 
+  # 4. Build reference blank library
   pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (width, height)
   bg_library = {}
 
@@ -331,7 +414,7 @@ def run_depthmap(model, press_path: str, blank_path: str, device: str):
   return np.zeros(TARGET_SIZE, dtype=np.float32)
 
 
-with st.spinner("Connecting to DIGIT database & indexing reference blanks..."):
+with st.spinner("Loading TouchNet model & DIGIT calibration data..."):
   (
       device,
       pretrained,
