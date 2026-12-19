@@ -3,6 +3,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -19,7 +21,7 @@ import torch
 st.set_page_config(page_title="Vision-Based Tactile Sensor", layout="wide")
 st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
-TARGET_SIZE = (240, 320)  # (height, width) expected by TouchNet / py3DCal
+TARGET_SIZE = (240, 320)  # (height, width) matching Colab target_size = (240, 320)
 DEFAULT_PX_PER_MM = 18.0
 
 HF_BASE_URL = (
@@ -35,7 +37,7 @@ LOCAL_DATA_DIR = "./data"
 
 
 def _download_file(url: str, dest_path: str, label: str) -> str | None:
-  """Download a file from Hugging Face if not already present locally."""
+  """Download a file from Hugging Face if not already saved locally."""
   if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
     return dest_path
   parent = os.path.dirname(dest_path)
@@ -53,7 +55,7 @@ def _download_file(url: str, dest_path: str, label: str) -> str | None:
 
 
 def _ensure_calibration_data() -> tuple[str | None, str | None]:
-  """Download and extract calibration data from Hugging Face if needed."""
+  """Download and extract digit_calibration_data.tar.gz from Hugging Face."""
   blank_matches = glob.glob(
       os.path.join(LOCAL_DATA_DIR, "**/blank_images/blank.png"), recursive=True
   )
@@ -69,8 +71,6 @@ def _ensure_calibration_data() -> tuple[str | None, str | None]:
   )
   if archive_path and os.path.exists(archive_path):
     try:
-      import tarfile
-
       with tarfile.open(archive_path, "r:gz") as tar:
         tar.extractall(path=LOCAL_DATA_DIR)
     except Exception as exc:
@@ -90,7 +90,7 @@ def _ensure_calibration_data() -> tuple[str | None, str | None]:
 
 
 def _ensure_fallback_blank(blank_path: str) -> str:
-  """Create a synthetic fallback blank image if no official blank exists."""
+  """Create a local fallback blank PNG if the dataset blank is unavailable."""
   parent_dir = os.path.dirname(blank_path)
   if parent_dir:
     os.makedirs(parent_dir, exist_ok=True)
@@ -109,10 +109,67 @@ def _ensure_fallback_blank(blank_path: str) -> str:
   return blank_path
 
 
-def _load_touchnet(device: str):
-  """Initialize TouchNet and load Hugging Face or local weights."""
-  ckpt_path = _download_file(
+def _load_digit_dataset_safe(root: str = LOCAL_DATA_DIR):
+  """Try local dataset first without hitting Zenodo."""
+  try:
+    return datasets.DIGIT(root=root, download=False)
+  except Exception:
+    return None
+
+
+def _try_load_local_checkpoint(model, device: str) -> bool:
+  """Load Hugging Face or local TouchNet weights if available."""
+  ckpt_file = _download_file(
       HF_WEIGHTS_URL, LOCAL_WEIGHTS_PATH, "TouchNet weights"
+  )
+  candidates = [
+      ckpt_file,
+      "./data/touchnet_digit.pth",
+      "./data/touchnet_digit.pt",
+      "./weights/touchnet_digit.pth",
+      "./weights/touchnet_digit.pt",
+  ]
+  for ckpt_path in candidates:
+    if ckpt_path and os.path.exists(ckpt_path):
+      try:
+        state = torch.load(ckpt_path, map_location=device)
+        if isinstance(state, dict) and "state_dict" in state:
+          state = state["state_dict"]
+        if isinstance(state, dict) and hasattr(model, "load_state_dict"):
+          model.load_state_dict(state, strict=False)
+          return True
+      except Exception:
+        continue
+  return False
+
+
+def _load_touchnet_safe(device: str):
+  """Initialize TouchNet using Hugging Face weights (avoids Zenodo 403)."""
+  for build_fn in (
+      lambda: models.TouchNet(
+          load_pretrained=False,
+          sensor_type=p3d.SensorType.DIGIT,
+          root=LOCAL_DATA_DIR,
+      ),
+      lambda: models.TouchNet(
+          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT
+      ),
+      lambda: models.TouchNet(),
+  ):
+    try:
+      model = build_fn()
+      if _try_load_local_checkpoint(model, device):
+        if hasattr(model, "to"):
+          model = model.to(device)
+        if hasattr(model, "eval"):
+          model.eval()
+        return model
+    except Exception:
+      continue
+
+  st.warning(
+      "Could not load TouchNet weights from Hugging Face. Using uninitialized"
+      " TouchNet fallback."
   )
   for build_fn in (
       lambda: models.TouchNet(
@@ -127,12 +184,6 @@ def _load_touchnet(device: str):
   ):
     try:
       model = build_fn()
-      if ckpt_path and os.path.exists(ckpt_path) and hasattr(model, "load_state_dict"):
-        state = torch.load(ckpt_path, map_location=device)
-        if isinstance(state, dict) and "state_dict" in state:
-          state = state["state_dict"]
-        if isinstance(state, dict):
-          model.load_state_dict(state, strict=False)
       if hasattr(model, "to"):
         model = model.to(device)
       if hasattr(model, "eval"):
@@ -140,19 +191,38 @@ def _load_touchnet(device: str):
       return model
     except Exception:
       continue
+
   raise RuntimeError("Could not initialize TouchNet.")
 
 
-def _resize_rgb(file_or_path, out_png_path: str | None = None) -> np.ndarray:
-  """Resize image to TARGET_SIZE (width=320, height=240) as uint8 RGB."""
-  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])
-  with Image.open(file_or_path) as img:
-    rgb = img.convert("RGB")
-    if rgb.size != pil_size:
-      rgb = rgb.resize(pil_size, Image.Resampling.LANCZOS)
-    if out_png_path:
-      rgb.save(out_png_path)
-    return np.array(rgb, dtype=np.uint8)
+def _build_base_blanks(
+    db_blank_path: str, fallback_blank: str
+) -> dict[str, np.ndarray]:
+  """Keep DIGIT_Official_blank.png and Fallback_blank.png as base blanks."""
+  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (320, 240)
+  base_blanks: dict[str, np.ndarray] = {}
+
+  if db_blank_path and os.path.exists(db_blank_path):
+    try:
+      with Image.open(db_blank_path) as img:
+        base_blanks["DIGIT_Official_blank.png"] = np.array(
+            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+    except Exception:
+      pass
+
+  if fallback_blank and os.path.exists(fallback_blank):
+    try:
+      with Image.open(fallback_blank) as img:
+        base_blanks["Fallback_blank.png"] = np.array(
+            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+    except Exception:
+      pass
+
+  return base_blanks
 
 
 @st.cache_resource
@@ -174,45 +244,43 @@ def load_digit_database_and_model():
     except Exception:
       pass
 
-  try:
-    ds = datasets.DIGIT(root=LOCAL_DATA_DIR, download=False)
-    if ds is not None and getattr(ds, "dataset_path", None):
-      ds_blank = os.path.join(ds.dataset_path, "blank_images", "blank.png")
-      ds_meta = os.path.join(ds.dataset_path, "annotations", "metadata.json")
-      if os.path.exists(ds_blank):
-        db_blank_path = ds_blank
-      if os.path.exists(ds_meta):
-        try:
-          with open(ds_meta, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-          if "px_per_mm" in meta and float(meta["px_per_mm"]) > 0:
-            db_px_per_mm = float(meta["px_per_mm"])
-        except Exception:
-          pass
-  except Exception:
-    pass
+  ds = _load_digit_dataset_safe(root=LOCAL_DATA_DIR)
+  if ds is not None and getattr(ds, "dataset_path", None):
+    D = ds.dataset_path
+    ds_blank = os.path.join(D, "blank_images", "blank.png")
+    ds_meta = os.path.join(D, "annotations", "metadata.json")
+    if os.path.exists(ds_blank):
+      db_blank_path = ds_blank
+    if os.path.exists(ds_meta):
+      try:
+        with open(ds_meta, "r", encoding="utf-8") as f:
+          meta = json.load(f)
+        if "px_per_mm" in meta and float(meta["px_per_mm"]) > 0:
+          db_px_per_mm = float(meta["px_per_mm"])
+      except Exception:
+        pass
 
-  pretrained = _load_touchnet(device)
+  pretrained = _load_touchnet_safe(device)
+  base_blanks = _build_base_blanks(db_blank_path, fallback_blank)
 
-  base_blanks: dict[str, np.ndarray] = {}
-  if db_blank_path and os.path.exists(db_blank_path):
-    try:
-      base_blanks["DIGIT_Official_blank.png"] = _resize_rgb(db_blank_path)
-    except Exception:
-      pass
-  if fallback_blank and os.path.exists(fallback_blank):
-    try:
-      base_blanks["Fallback_blank.png"] = _resize_rgb(fallback_blank)
-    except Exception:
-      pass
+  return device, pretrained, db_blank_path, db_px_per_mm, base_blanks, ds
 
-  return device, pretrained, db_blank_path, db_px_per_mm, base_blanks
+
+def _prepare_sensor_image(file_or_path, out_png_path: str) -> np.ndarray:
+  """Resize uploaded/blank image to target_size = (240, 320)."""
+  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (320, 240)
+  with Image.open(file_or_path) as img:
+    rgb = img.convert("RGB")
+    if rgb.size != pil_size:
+      rgb = rgb.resize(pil_size, Image.Resampling.LANCZOS)
+    rgb.save(out_png_path)
+    return np.array(rgb, dtype=np.uint8)
 
 
 def match_dataset_lighting(
     img_path: str, ref_blank_path: str, out_path: str
 ) -> str:
-  """Match per-channel RGB mean and std to the reference blank."""
+  """Adjusts per-channel RGB mean and std to match DIGIT dataset lighting."""
   img = np.array(Image.open(img_path).convert("RGB"), dtype=np.float32)
   if ref_blank_path and os.path.exists(ref_blank_path):
     ref_raw = Image.open(ref_blank_path).convert("RGB")
@@ -244,7 +312,6 @@ def find_best_matching_blank(pressed_arr: np.ndarray, bg_library: dict):
   border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
   p_border = pressed_arr[border_mask].astype(np.float32)
   p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
-
   best_name, best_arr, best_score = None, None, float("inf")
   for name, cand_arr in candidates.items():
     c_border = cand_arr[border_mask].astype(np.float32)
@@ -254,7 +321,6 @@ def find_best_matching_blank(pressed_arr: np.ndarray, bg_library: dict):
     )
     if score < best_score:
       best_score, best_name, best_arr = score, name, cand_arr
-
   rmse = np.sqrt(best_score)
   similarity_pct = max(0.0, min(100.0, 100.0 * (1.0 - rmse / 128.0)))
   return best_name, best_arr, similarity_pct
@@ -315,13 +381,15 @@ def get_centroid(mask_or_depth: np.ndarray, is_mask: bool = False):
 
 
 def run_depthmap(model, press_path: str, blank_path: str, device: str):
-  for fn in (
+  call_attempts = [
       lambda: p3d.get_depthmap(model, press_path, blank_path, device),
       lambda: p3d.get_depthmap(
           model=model, image_path=press_path, blank_image_path=blank_path
       ),
       lambda: p3d.get_depthmap(model=model, image_path=press_path),
-  ):
+  ]
+  last_err = None
+  for fn in call_attempts:
     try:
       result = fn()
       if isinstance(result, torch.Tensor):
@@ -329,15 +397,22 @@ def run_depthmap(model, press_path: str, blank_path: str, device: str):
       arr = np.squeeze(np.asarray(result, dtype=np.float32))
       if arr.ndim == 2:
         return arr
-    except TypeError:
-      continue
+    except TypeError as err:
+      last_err = err
+  if last_err is not None:
+    raise last_err
   return np.zeros(TARGET_SIZE, dtype=np.float32)
 
 
 with st.spinner("Loading TouchNet model & DIGIT calibration data..."):
-  device, pretrained, db_blank_path, db_px_per_mm, base_blanks = (
-      load_digit_database_and_model()
-  )
+  (
+      device,
+      pretrained,
+      db_blank_path,
+      db_px_per_mm,
+      base_blanks,
+      ds,
+  ) = load_digit_database_and_model()
 
 col1, col2 = st.columns(2)
 with col1:
@@ -359,7 +434,7 @@ norm_blank_path = os.path.join(
 
 bg_library = dict(base_blanks)
 if blank_file is not None:
-  user_blank_arr = _resize_rgb(blank_file, blank_tmp_raw)
+  user_blank_arr = _prepare_sensor_image(blank_file, blank_tmp_raw)
   match_dataset_lighting(blank_tmp_raw, db_blank_path, norm_blank_path)
   bg_library[blank_file.name] = user_blank_arr
   custom_blank_mode = True
@@ -404,7 +479,7 @@ if pressed_files:
           tempfile.gettempdir(), f"colab_norm_press_{idx}.png"
       )
 
-      pressed_arr = _resize_rgb(p_file, raw_press_path)
+      pressed_arr = _prepare_sensor_image(p_file, raw_press_path)
       match_dataset_lighting(raw_press_path, db_blank_path, norm_press_path)
 
       if custom_blank_mode:
@@ -419,3 +494,216 @@ if pressed_files:
         matched_raw_path = os.path.join(
             tempfile.gettempdir(), f"matched_blank_{idx}.png"
         )
+        matched_norm_path = os.path.join(
+            tempfile.gettempdir(), f"matched_norm_blank_{idx}.png"
+        )
+        Image.fromarray(blank_arr).save(matched_raw_path)
+        match_dataset_lighting(
+            matched_raw_path, db_blank_path, matched_norm_path
+        )
+        active_blank_for_depth = matched_norm_path
+
+      my_depth = run_depthmap(
+          pretrained, norm_press_path, active_blank_for_depth, device
+      )
+      cx, cy = get_centroid(my_depth)
+      yy, xx = np.mgrid[0 : my_depth.shape[0], 0 : my_depth.shape[1]]
+      stem = os.path.splitext(p_file.name)[0].replace(" ", "_")
+
+      st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
+      st.caption(
+          f"Reference Background: **{blank_label}** | Deepest point:"
+          f" {my_depth.max():.1f} px = {my_depth.max() / px_per_mm:.2f} mm"
+      )
+
+      tab1, tab2, tab3, tab4 = st.tabs([
+          "1. Sensor Photo, Predicted Depth & 3D Surface",
+          "2. Clearing Up Background Noise (mm)",
+          "3. Individual Event Frame (4-Panel)",
+          "4. RGB Diagnostic",
+      ])
+
+      with tab1:
+        fig_2d, ax = plt.subplots(1, 2, figsize=(11, 4.2))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f"Photo {idx + 1}: {p_file.name}")
+        ax[0].axis("off")
+
+        im1 = ax[1].imshow(my_depth, cmap=cmap_choice)
+        cross_size = 15
+        ax[1].plot(
+            [cx - cross_size, cx + cross_size],
+            [cy, cy],
+            color="white",
+            linewidth=2,
+        )
+        ax[1].plot(
+            [cx, cx],
+            [cy - cross_size, cy + cross_size],
+            color="white",
+            linewidth=2,
+        )
+        ax[1].set_title(
+            f"Predicted depth map\nCentroid Contact Point: ({cx} px, {cy} px)"
+        )
+        ax[1].axis("off")
+        fig_2d.colorbar(im1, ax=ax[1], label="depth (pixels)", shrink=0.75)
+        plt.tight_layout()
+        st.pyplot(fig_2d, use_container_width=True)
+        plt.close(fig_2d)
+
+        fig_3d = plt.figure(figsize=(7.5, 5.2))
+        ax2 = fig_3d.add_subplot(1, 1, 1, projection="3d")
+        surf1 = ax2.plot_surface(
+            xx, yy, my_depth, cmap=cmap_choice, edgecolor="none"
+        )
+        ax2.scatter(
+            [cx],
+            [cy],
+            [my_depth[cy, cx]],
+            color="red",
+            s=40,
+            label="Centroid",
+        )
+        ax2.set_title(
+            f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})\n"
+            f"{p_file.name}"
+        )
+        ax2.set_xlabel("X (pixels)")
+        ax2.set_ylabel("Y (pixels)")
+        ax2.set_zlabel("Depth (pixels)")
+        fig_3d.colorbar(surf1, ax=ax2, label="Depth Scale", shrink=0.65)
+        plt.tight_layout()
+        st.pyplot(fig_3d, use_container_width=True)
+        buf1 = io.BytesIO()
+        fig_3d.savefig(buf1, format="png", dpi=200, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_depth_3d.png", buf1.getvalue())
+        plt.close(fig_3d)
+
+      with tab2:
+        depth_mm = my_depth / px_per_mm
+        noise_floor_mm = depth_mm.max() * 0.30
+        contact_mask = (depth_mm > noise_floor_mm).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cleaned_mask
+        )
+        if num_labels > 1:
+          largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
+              np.uint8
+          )
+        isolated_depth_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
+        icx, icy = get_centroid(cleaned_mask, is_mask=True)
+        centroid_depth_val = isolated_depth_mm[icy, icx]
+
+        fig2 = plt.figure(figsize=(13, 5.2))
+        ax1 = fig2.add_subplot(1, 2, 1)
+        im2 = ax1.imshow(isolated_depth_mm, cmap=cmap_choice)
+        cross_size = 15
+        ax1.plot(
+            [icx - cross_size, icx + cross_size],
+            [icy, icy],
+            color="white",
+            linewidth=2,
+            label="Centroid (Center of Mass)",
+        )
+        ax1.plot(
+            [icx, icx],
+            [icy - cross_size, icy + cross_size],
+            color="white",
+            linewidth=2,
+        )
+        ax1.set_title(
+            f"Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:"
+            f" {centroid_depth_val:.2f} mm"
+        )
+        ax1.axis("off")
+        ax1.legend(loc="upper right")
+        fig2.colorbar(im2, ax=ax1, label="Depth (mm)", shrink=0.7)
+
+        ax2 = fig2.add_subplot(1, 2, 2, projection="3d")
+        surf2 = ax2.plot_surface(
+            xx, yy, isolated_depth_mm, cmap=cmap_choice, edgecolor="none"
+        )
+        ax2.set_title("Isolated 3D Probing Profile")
+        ax2.set_xlabel("X (pixels)")
+        ax2.set_ylabel("Y (pixels)")
+        ax2.set_zlabel("Depth (mm)")
+        ax2.set_zlim(0, max(0.5, float(isolated_depth_mm.max())))
+        fig2.colorbar(surf2, ax=ax2, label="Depth (mm)", shrink=0.6)
+
+        plt.suptitle(
+            f"Corrected Depth Map ({p_file.name}): Contact Isolated From Noise",
+            fontsize=13,
+            y=0.98,
+        )
+        plt.tight_layout()
+        st.pyplot(fig2, use_container_width=True)
+        buf2 = io.BytesIO()
+        fig2.savefig(buf2, format="png", dpi=200, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
+        plt.close(fig2)
+
+      with tab3:
+        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
+            pressed_arr, blank_arr, c_th=c_th
+        )
+        fig3, ax = plt.subplots(1, 4, figsize=(15, 4.2))
+        ax[0].imshow(log_prev, cmap="gray")
+        ax[0].set_title(f"log(I(t - Δ))\n({blank_label})")
+        ax[0].axis("off")
+        ax[1].imshow(log_curr, cmap="gray")
+        ax[1].set_title(f"log(I(t))\n({p_file.name})")
+        ax[1].axis("off")
+        vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
+        ax[2].imshow(delta_t, cmap="gray", vmin=-vmax, vmax=vmax)
+        ax[2].set_title("δ(t) = log(I(t)) - log(I(t - Δ))")
+        ax[2].axis("off")
+        ax[3].imshow(event_frame)
+        ax[3].set_title(
+            f"Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)"
+        )
+        ax[3].axis("off")
+        plt.suptitle(
+            f"Individual Event Frame ({idx + 1}/{len(pressed_files)}):"
+            f" {p_file.name}",
+            fontsize=13,
+            y=1.02,
+        )
+        plt.tight_layout()
+        st.pyplot(fig3, use_container_width=True)
+        buf3 = io.BytesIO()
+        fig3.savefig(buf3, format="png", dpi=200, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
+        plt.close(fig3)
+
+      with tab4:
+        diff_img = cv2.absdiff(pressed_arr, blank_arr)
+        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f"Pressed: {p_file.name}")
+        ax[0].axis("off")
+        ax[1].imshow(blank_arr)
+        ax[1].set_title(f"Blank Photo ({blank_label})")
+        ax[1].axis("off")
+        ax[2].imshow(
+            np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
+        )
+        ax[2].set_title("RGB Difference (Amplified x3)")
+        ax[2].axis("off")
+        plt.suptitle(f"Diagnostic: {p_file.name}", fontsize=13)
+        plt.tight_layout()
+        st.pyplot(fig4, use_container_width=True)
+        buf4 = io.BytesIO()
+        fig4.savefig(buf4, format="png", dpi=200, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_diagnostic.png", buf4.getvalue())
+        plt.close(fig4)
+
+  st.sidebar.download_button(
+      label="Download All Outputs (ZIP)",
+      data=zip_buffer.getvalue(),
+      file_name="tactile_results.zip",
+      mime="application/zip",
+  )
