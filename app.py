@@ -527,52 +527,55 @@ if pressed_files:
       ])
 
       with tab1:
-        fig1 = plt.figure(figsize=(15, 4.8))
-        ax0 = fig1.add_subplot(1, 3, 1)
-        ax0.imshow(pressed_arr)
-        ax0.set_title(f"Photo {idx + 1}: {p_file.name}")
-        ax0.axis("off")
+        # Colab Section 6 style: Sensor photo + Predicted Depth side by side (8x4)
+        fig_2d, ax = plt.subplots(1, 2, figsize=(9.5, 4.2))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f"Photo {idx + 1}: {p_file.name}")
+        ax[0].axis("off")
 
-        ax1 = fig1.add_subplot(1, 3, 2)
-        im1 = ax1.imshow(my_depth, cmap=cmap_choice)
+        im1 = ax[1].imshow(my_depth, cmap=cmap_choice)
         cross_size = 15
-        ax1.plot(
+        ax[1].plot(
             [cx - cross_size, cx + cross_size],
             [cy, cy],
             color="white",
             linewidth=2,
         )
-        ax1.plot(
+        ax[1].plot(
             [cx, cx],
             [cy - cross_size, cy + cross_size],
             color="white",
             linewidth=2,
         )
-        ax1.set_title(
-            f"Predicted Depth\nCentroid: ({cx} px, {cy} px) |"
-            f" {my_depth[cy, cx]:.2f} px"
+        ax[1].set_title(
+            f"Predicted depth map\nCentroid Contact Point: ({cx} px, {cy} px)"
         )
-        ax1.axis("off")
-        fig1.colorbar(im1, ax=ax1, label="depth (pixels)", shrink=0.7)
+        ax[1].axis("off")
+        fig_2d.colorbar(im1, ax=ax[1], label="depth (pixels)", shrink=0.7)
+        plt.tight_layout()
+        st.pyplot(fig_2d, use_container_width=False)
+        plt.close(fig_2d)
 
-        ax2 = fig1.add_subplot(1, 3, 3, projection="3d")
+        # Colab Section 4 style: Dedicated 3D surface plot (8x6) so it isn't cramped
+        fig_3d = plt.figure(figsize=(8, 6))
+        ax2 = fig_3d.add_subplot(1, 1, 1, projection="3d")
         surf1 = ax2.plot_surface(
             xx, yy, my_depth, cmap=cmap_choice, edgecolor="none"
         )
         ax2.set_title(
-            f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})"
+            f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})\n"
+            f"{p_file.name}"
         )
         ax2.set_xlabel("X (pixels)")
         ax2.set_ylabel("Y (pixels)")
         ax2.set_zlabel("Depth (pixels)")
-        fig1.colorbar(surf1, ax=ax2, label="Depth Scale", shrink=0.5)
-
+        fig_3d.colorbar(surf1, ax=ax2, label="Depth Scale", shrink=0.5)
         plt.tight_layout()
-        st.pyplot(fig1, use_container_width=True)
+        st.pyplot(fig_3d, use_container_width=False)
         buf1 = io.BytesIO()
-        fig1.savefig(buf1, format="png", dpi=200, bbox_inches="tight")
+        fig_3d.savefig(buf1, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_depth_3d.png", buf1.getvalue())
-        plt.close(fig1)
+        plt.close(fig_3d)
 
       with tab2:
         depth_mm = my_depth / px_per_mm
@@ -634,7 +637,7 @@ if pressed_files:
             y=0.98,
         )
         plt.tight_layout()
-        st.pyplot(fig2, use_container_width=True)
+        st.pyplot(fig2, use_container_width=False)
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
@@ -667,7 +670,7 @@ if pressed_files:
             y=1.02,
         )
         plt.tight_layout()
-        st.pyplot(fig3, use_container_width=True)
+        st.pyplot(fig3, use_container_width=False)
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
@@ -689,7 +692,7 @@ if pressed_files:
         ax[2].axis("off")
         plt.suptitle(f"Diagnostic: {p_file.name}", fontsize=14)
         plt.tight_layout()
-        st.pyplot(fig4, use_container_width=True)
+        st.pyplot(fig4, use_container_width=False)
         buf4 = io.BytesIO()
         fig4.savefig(buf4, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_diagnostic.png", buf4.getvalue())
