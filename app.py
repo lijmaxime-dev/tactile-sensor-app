@@ -10,7 +10,7 @@ import zipfile
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 import py3DCal as p3d
 from py3DCal import datasets, models
 import streamlit as st
@@ -57,6 +57,78 @@ def _load_digit_dataset_safe(root: str = "./data"):
   return None
 
 
+def _try_load_local_checkpoint(model, device: str) -> bool:
+  """Load local TouchNet weights if present on disk."""
+  candidates = [
+      "./data/touchnet_digit.pth",
+      "./data/touchnet_digit.pt",
+      "./weights/touchnet_digit.pth",
+      "./weights/touchnet_digit.pt",
+  ]
+  for ckpt_path in candidates:
+    if os.path.exists(ckpt_path):
+      try:
+        state = torch.load(ckpt_path, map_location=device)
+        if isinstance(state, dict) and "state_dict" in state:
+          state = state["state_dict"]
+        if isinstance(state, dict) and hasattr(model, "load_state_dict"):
+          model.load_state_dict(state, strict=False)
+          return True
+      except Exception:
+        continue
+  return False
+
+
+def _load_touchnet_safe(device: str):
+  """Initialize TouchNet without crashing if remote Zenodo weights return 403."""
+  pretrained_calls = [
+      lambda: models.TouchNet(
+          load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
+      ),
+      lambda: models.TouchNet(
+          load_pretrained=True, sensor_type=p3d.SensorType.DIGIT
+      ),
+  ]
+  last_err = None
+  for build_fn in pretrained_calls:
+    try:
+      model = build_fn()
+      if hasattr(model, "to"):
+        model = model.to(device)
+      if hasattr(model, "eval"):
+        model.eval()
+      return model
+    except Exception as exc:
+      last_err = exc
+
+  st.warning(
+      f"Pretrained TouchNet weights unavailable ({last_err}). Using"
+      " local/fallback TouchNet weights."
+  )
+  fallback_calls = [
+      lambda: models.TouchNet(
+          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT, root="./data"
+      ),
+      lambda: models.TouchNet(
+          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT
+      ),
+      lambda: models.TouchNet(),
+  ]
+  for build_fn in fallback_calls:
+    try:
+      model = build_fn()
+      _try_load_local_checkpoint(model, device)
+      if hasattr(model, "to"):
+        model = model.to(device)
+      if hasattr(model, "eval"):
+        model.eval()
+      return model
+    except Exception:
+      continue
+
+  raise RuntimeError(f"Could not initialize TouchNet: {last_err}")
+
+
 @st.cache_resource
 def load_digit_database_and_model():
   device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -80,14 +152,7 @@ def load_digit_database_and_model():
       except Exception:
         pass
 
-  try:
-    pretrained = models.TouchNet(
-        load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
-    )
-  except Exception:
-    pretrained = models.TouchNet(
-        load_pretrained=True, sensor_type=p3d.SensorType.DIGIT
-    )
+  pretrained = _load_touchnet_safe(device)
 
   pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (width, height)
   bg_library = {}
