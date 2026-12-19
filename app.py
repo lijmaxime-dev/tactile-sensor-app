@@ -12,7 +12,7 @@ import zipfile
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import py3DCal as p3d
 from py3DCal import datasets, models
 import streamlit as st
@@ -34,6 +34,20 @@ HF_CALIB_URL = f"{HF_BASE_URL}/digit_calibration_data.tar.gz"
 LOCAL_WEIGHTS_PATH = "./weights/digit_pretrained_weights.pth"
 LOCAL_CALIB_ARCHIVE = "./data/digit_calibration_data.tar.gz"
 LOCAL_DATA_DIR = "./data"
+
+
+def _load_image_preserve_aspect(file_or_path, pil_size=(320, 240)) -> np.ndarray:
+  """Resize image to pil_size without stretching circles into ovals."""
+  with Image.open(file_or_path) as img:
+    rgb = img.convert("RGB")
+    fitted = ImageOps.pad(
+        rgb,
+        pil_size,
+        method=Image.Resampling.LANCZOS,
+        color=(0, 0, 0),
+        centering=(0.5, 0.5),
+    )
+    return np.array(fitted, dtype=np.uint8)
 
 
 def _download_file(url: str, dest_path: str, label: str) -> str | None:
@@ -167,7 +181,6 @@ def _load_touchnet_safe(device: str):
     except Exception:
       continue
 
-  # Fallback: uninitialized model if Hugging Face download failed
   st.warning(
       "Could not load TouchNet weights from Hugging Face. Using uninitialized"
       " TouchNet fallback."
@@ -242,11 +255,9 @@ def load_digit_database_and_model():
 
   if os.path.exists(db_blank_path):
     try:
-      with Image.open(db_blank_path) as img:
-        bg_library["DIGIT_Official_blank.png"] = np.array(
-            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-            dtype=np.uint8,
-        )
+      bg_library["DIGIT_Official_blank.png"] = _load_image_preserve_aspect(
+          db_blank_path, pil_size
+      )
     except Exception:
       pass
 
@@ -288,21 +299,16 @@ def load_digit_database_and_model():
   for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
     if p.lower().endswith((".png", ".jpg", ".jpeg")):
       try:
-        with Image.open(p) as img:
-          arr = np.array(
-              img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-              dtype=np.uint8,
-          )
-          bg_library[os.path.basename(p)] = arr
+        bg_library[os.path.basename(p)] = _load_image_preserve_aspect(
+            p, pil_size
+        )
       except Exception:
         continue
 
   if not bg_library:
-    with Image.open(fallback_blank) as img:
-      bg_library["Fallback_blank.png"] = np.array(
-          img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-          dtype=np.uint8,
-      )
+    bg_library["Fallback_blank.png"] = _load_image_preserve_aspect(
+        fallback_blank, pil_size
+    )
 
   return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
@@ -406,7 +412,8 @@ def run_depthmap(model, press_path: str, blank_path: str, device: str):
         result = result.detach().cpu().numpy()
       arr = np.squeeze(np.asarray(result, dtype=np.float32))
       if arr.ndim == 2:
-        return arr
+        # Smooth out tiny pixel-level noise so the contact bump is cleaner
+        return cv2.GaussianBlur(arr, (5, 5), 0)
     except TypeError as err:
       last_err = err
   if last_err is not None:
@@ -464,23 +471,13 @@ if pressed_files:
   pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])
   user_blank_arr = None
   if blank_file is not None:
-    user_blank_arr = np.array(
-        Image.open(blank_file)
-        .convert("RGB")
-        .resize(pil_size, Image.Resampling.LANCZOS),
-        dtype=np.uint8,
-    )
+    user_blank_arr = _load_image_preserve_aspect(blank_file, pil_size)
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
     for idx, p_file in enumerate(pressed_files):
       st.divider()
-      pressed_arr = np.array(
-          Image.open(p_file)
-          .convert("RGB")
-          .resize(pil_size, Image.Resampling.LANCZOS),
-          dtype=np.uint8,
-      )
+      pressed_arr = _load_image_preserve_aspect(p_file, pil_size)
 
       if user_blank_arr is not None:
         blank_arr = user_blank_arr
@@ -514,39 +511,44 @@ if pressed_files:
 
       with tab1:
         cx, cy = get_centroid(depth)
-        fig1 = plt.figure(figsize=(16, 4.8))
-        ax0 = fig1.add_subplot(1, 3, 1)
-        ax0.imshow(pressed_arr)
-        ax0.set_title(f"Original Sensor Photo\n({p_file.name})")
-        ax0.axis("off")
-
-        ax1 = fig1.add_subplot(1, 3, 2)
-        im1 = ax1.imshow(depth, cmap=cmap_choice)
-        ax1.plot([cx - 15, cx + 15], [cy, cy], color="white", linewidth=2)
-        ax1.plot([cx, cx], [cy - 15, cy + 15], color="white", linewidth=2)
-        ax1.set_title(
-            f"2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:"
-            f" {depth[cy, cx]:.2f} px"
-        )
-        ax1.axis("off")
-        fig1.colorbar(im1, ax=ax1, label="Depth (pixels)", shrink=0.7)
-
-        ax2 = fig1.add_subplot(1, 3, 3, projection="3d")
-        surf1 = ax2.plot_surface(
-            xx, yy, depth, cmap=cmap_choice, edgecolor="none"
-        )
-        ax2.set_title("3D Contact Surface")
-        ax2.set_xlabel("X (px)")
-        ax2.set_ylabel("Y (px)")
-        ax2.set_zlabel("Depth (px)")
-        fig1.colorbar(surf1, ax=ax2, label="Depth (pixels)", shrink=0.5)
-
-        plt.tight_layout()
-        st.pyplot(fig1)
-        buf1 = io.BytesIO()
-        fig1.savefig(buf1, format="png", dpi=150, bbox_inches="tight")
-        zf.writestr(f"{idx+1:02d}_{stem}_raw_3d.png", buf1.getvalue())
-        plt.close(fig1)
+        c1, c2, c3 = st.columns(3)
+        with c1:
+          st.image(
+              pressed_arr,
+              caption=f"Original Sensor Photo ({p_file.name})",
+              use_container_width=True,
+          )
+        with c2:
+          fig_2d, ax1 = plt.subplots(figsize=(5, 4))
+          im1 = ax1.imshow(depth, cmap=cmap_choice)
+          ax1.plot([cx - 15, cx + 15], [cy, cy], color="white", linewidth=2)
+          ax1.plot([cx, cx], [cy - 15, cy + 15], color="white", linewidth=2)
+          ax1.set_title(
+              f"2D Depth Map\nCentroid: ({cx}, {cy}) | {depth[cy, cx]:.2f} px",
+              fontsize=10,
+          )
+          ax1.axis("off")
+          fig_2d.colorbar(im1, ax=ax1, label="Depth (px)", shrink=0.8)
+          plt.tight_layout()
+          st.pyplot(fig_2d, use_container_width=True)
+          plt.close(fig_2d)
+        with c3:
+          fig_3d = plt.figure(figsize=(5.5, 4))
+          ax2 = fig_3d.add_subplot(1, 1, 1, projection="3d")
+          surf1 = ax2.plot_surface(
+              xx, yy, depth, cmap=cmap_choice, edgecolor="none"
+          )
+          ax2.set_title("3D Contact Surface", fontsize=10)
+          ax2.set_xlabel("X (px)")
+          ax2.set_ylabel("Y (px)")
+          ax2.set_zlabel("Depth (px)")
+          fig_3d.colorbar(surf1, ax=ax2, label="Depth (px)", shrink=0.6)
+          plt.tight_layout()
+          st.pyplot(fig_3d, use_container_width=True)
+          buf1 = io.BytesIO()
+          fig_3d.savefig(buf1, format="png", dpi=150, bbox_inches="tight")
+          zf.writestr(f"{idx+1:02d}_{stem}_raw_3d.png", buf1.getvalue())
+          plt.close(fig_3d)
 
       with tab2:
         depth_mm = depth / px_per_mm
@@ -565,7 +567,7 @@ if pressed_files:
         isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
         icx, icy = get_centroid(cleaned_mask, is_mask=True)
 
-        fig2 = plt.figure(figsize=(14, 5))
+        fig2 = plt.figure(figsize=(12, 4.8))
         ax1 = fig2.add_subplot(1, 2, 1)
         im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
         ax1.plot(
@@ -573,16 +575,16 @@ if pressed_files:
             [icy, icy],
             color="white",
             linewidth=2,
-            label="Centroid (Center of Mass)",
+            label="Centroid",
         )
         ax1.plot([icx, icx], [icy - 15, icy + 15], color="white", linewidth=2)
         ax1.set_title(
-            f"Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:"
+            f"Isolated 2D Contact Area\nCenter: ({icx}, {icy}) |"
             f" {isolated_mm[icy, icx]:.2f} mm"
         )
         ax1.axis("off")
         ax1.legend(loc="upper right")
-        fig2.colorbar(im2, ax=ax1, label="Depth (mm)", shrink=0.7)
+        fig2.colorbar(im2, ax=ax1, label="Depth (mm)", shrink=0.75)
 
         ax2 = fig2.add_subplot(1, 2, 2, projection="3d")
         surf2 = ax2.plot_surface(
@@ -593,10 +595,10 @@ if pressed_files:
         ax2.set_ylabel("Y (px)")
         ax2.set_zlabel("Depth (mm)")
         ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
-        fig2.colorbar(surf2, ax=ax2, label="Depth (mm)", shrink=0.5)
+        fig2.colorbar(surf2, ax=ax2, label="Depth (mm)", shrink=0.55)
 
         plt.tight_layout()
-        st.pyplot(fig2)
+        st.pyplot(fig2, use_container_width=True)
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format="png", dpi=150, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
@@ -606,7 +608,7 @@ if pressed_files:
         log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
             pressed_arr, blank_arr, c_th=c_th
         )
-        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
+        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.2))
         ax[0].imshow(log_prev, cmap="gray")
         ax[0].set_title(f"log(I(t - Δ))\n({blank_label})")
         ax[0].axis("off")
@@ -623,7 +625,7 @@ if pressed_files:
         )
         ax[3].axis("off")
         plt.tight_layout()
-        st.pyplot(fig3)
+        st.pyplot(fig3, use_container_width=True)
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format="png", dpi=150, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
@@ -631,7 +633,7 @@ if pressed_files:
 
       with tab4:
         diff_img = cv2.absdiff(pressed_arr, blank_arr)
-        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.2))
         ax[0].imshow(pressed_arr)
         ax[0].set_title(f"Pressed: {p_file.name}")
         ax[0].axis("off")
@@ -644,7 +646,7 @@ if pressed_files:
         ax[2].set_title("RGB Difference (Amplified x3)")
         ax[2].axis("off")
         plt.tight_layout()
-        st.pyplot(fig4)
+        st.pyplot(fig4, use_container_width=True)
         plt.close(fig4)
 
   st.sidebar.download_button(
