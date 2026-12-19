@@ -485,36 +485,41 @@ if pressed_files:
       ])
 
       with tab1:
-        st.markdown(f"**Original Photo ({orig_w} × {orig_h} px)**")
-        st.image(pressed_arr, width=orig_w)
+        top_left, top_right = st.columns(2)
+        with top_left:
+          st.markdown(f"**Original Photo ({orig_w} × {orig_h} px)**")
+          st.image(pressed_arr, width=orig_w)
 
-        fig_2d, ax1 = plt.subplots(
-            figsize=(orig_w / 100.0, orig_h / 100.0), dpi=100
-        )
-        fig_2d.subplots_adjust(left=0, right=0.86, top=0.9, bottom=0)
-        im1 = ax1.imshow(my_depth, cmap=cmap_choice, aspect="equal")
-        cross_size = max(8, int(min(orig_h, orig_w) * 0.05))
-        ax1.plot(
-            [cx - cross_size, cx + cross_size],
-            [cy, cy],
-            color="white",
-            linewidth=2,
-        )
-        ax1.plot(
-            [cx, cx],
-            [cy - cross_size, cy + cross_size],
-            color="white",
-            linewidth=2,
-        )
-        ax1.set_title(
-            f"Depth ({cx},{cy}) {my_depth[cy, cx]:.1f}px", fontsize=8
-        )
-        ax1.axis("off")
-        cbar_ax = fig_2d.add_axes([0.88, 0.05, 0.04, 0.8])
-        fig_2d.colorbar(im1, cax=cbar_ax)
-        st.pyplot(fig_2d, width=orig_w)
-        plt.close(fig_2d)
+        with top_right:
+          st.markdown(f"**2D Depth Map ({orig_w} × {orig_h} px)**")
+          fig_2d, ax1 = plt.subplots(
+              figsize=(orig_w / 100.0, orig_h / 100.0), dpi=100
+          )
+          fig_2d.subplots_adjust(left=0, right=0.86, top=0.9, bottom=0)
+          im1 = ax1.imshow(my_depth, cmap=cmap_choice, aspect="equal")
+          cross_size = max(8, int(min(orig_h, orig_w) * 0.05))
+          ax1.plot(
+              [cx - cross_size, cx + cross_size],
+              [cy, cy],
+              color="white",
+              linewidth=2,
+          )
+          ax1.plot(
+              [cx, cx],
+              [cy - cross_size, cy + cross_size],
+              color="white",
+              linewidth=2,
+          )
+          ax1.set_title(
+              f"2D Depth Map ({cx},{cy}) {my_depth[cy, cx]:.1f}px", fontsize=8
+          )
+          ax1.axis("off")
+          cbar_ax = fig_2d.add_axes([0.88, 0.05, 0.04, 0.8])
+          fig_2d.colorbar(im1, cax=cbar_ax)
+          st.pyplot(fig_2d, width=orig_w)
+          plt.close(fig_2d)
 
+        st.markdown("**3D Depth Map**")
         fig_3d = plt.figure(figsize=(7.5, 5.5))
         ax2 = fig_3d.add_subplot(1, 1, 1, projection="3d")
         surf1 = ax2.plot_surface(
@@ -528,9 +533,7 @@ if pressed_files:
             s=45,
             label="Centroid",
         )
-        ax2.set_title(
-            f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})"
-        )
+        ax2.set_title("3D Depth Map")
         ax2.set_xlabel("X (pixels)")
         ax2.set_ylabel("Y (pixels)")
         ax2.set_zlabel("Depth (pixels)")
@@ -602,7 +605,7 @@ if pressed_files:
             y=0.98,
         )
         plt.tight_layout()
-        st.pyplot(fig2, use_container_width=True)
+        st.pyplot(fig2, use_container_width=False)
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
@@ -635,7 +638,7 @@ if pressed_files:
             y=1.02,
         )
         plt.tight_layout()
-        st.pyplot(fig3, use_container_width=True)
+        st.pyplot(fig3, use_container_width=False)
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
@@ -657,7 +660,7 @@ if pressed_files:
         ax[2].axis("off")
         plt.suptitle(f"Diagnostic: {p_file.name}", fontsize=13)
         plt.tight_layout()
-        st.pyplot(fig4, use_container_width=True)
+        st.pyplot(fig4, use_container_width=False)
         buf4 = io.BytesIO()
         fig4.savefig(buf4, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_diagnostic.png", buf4.getvalue())
