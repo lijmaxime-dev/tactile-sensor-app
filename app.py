@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import zipfile
-
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
@@ -102,6 +101,7 @@ def find_best_matching_blank(pressed_arr, bg_library):
 
 
 def match_dataset_lighting_arr(img_arr, ref_blank_path):
+  """Exact match to Colab cell [17] match_dataset_lighting."""
   img = img_arr.astype(np.float32)
   ref = np.array(Image.open(ref_blank_path).convert("RGB"), dtype=np.float32)
   matched = np.zeros_like(img)
@@ -150,3 +150,258 @@ def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
 
 def get_centroid(mask_or_depth, is_mask=False):
   if not is_mask:
+    thresh = mask_or_depth.max() * 0.2
+    binary_mask = (mask_or_depth > thresh).astype(np.uint8) * 255
+  else:
+    binary_mask = mask_or_depth
+  M = cv2.moments(binary_mask)
+  if M["m00"] != 0:
+    return int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
+  cy, cx = np.unravel_index(np.argmax(mask_or_depth), mask_or_depth.shape)
+  return int(cx), int(cy)
+
+
+with st.spinner("Connecting to DIGIT database & indexing reference blanks..."):
+  (
+      device,
+      pretrained,
+      db_blank_path,
+      db_px_per_mm,
+      bg_library,
+  ) = load_digit_database_and_model()
+
+col1, col2 = st.columns(2)
+with col1:
+  pressed_files = st.file_uploader(
+      "Pressed Sensor Photos (Select one or multiple)",
+      type=["png", "jpg", "jpeg"],
+      accept_multiple_files=True,
+  )
+with col2:
+  blank_file = st.file_uploader(
+      f"Custom Blank Photo (Optional — auto-matches {len(bg_library)}"
+      " reference blanks if empty)",
+      type=["png", "jpg", "jpeg"],
+  )
+
+with st.expander(
+    f"View Reference Blank Library ({len(bg_library)} blanks loaded)"
+):
+  if st.button("Reload Blank Library"):
+    st.cache_resource.clear()
+    st.rerun()
+  cols = st.columns(5)
+  for idx, (b_name, b_arr) in enumerate(bg_library.items()):
+    with cols[idx % 5]:
+      st.image(b_arr, caption=b_name, use_container_width=True)
+
+ctrl1, ctrl2, ctrl3 = st.columns(3)
+with ctrl1:
+  c_th = st.slider("Event Threshold (c_th)", 0.01, 0.20, 0.075, 0.005)
+with ctrl2:
+  cmap_choice = st.selectbox(
+      "Colormap", ["viridis", "magma", "inferno", "turbo"], index=0
+  )
+with ctrl3:
+  px_per_mm = st.number_input(
+      "Scale (pixels per mm)", value=db_px_per_mm, min_value=1.0, step=0.5
+  )
+
+if pressed_files:
+  target_size = (240, 320)
+  user_blank_arr = None
+  if blank_file is not None:
+    user_blank_arr = np.array(
+        Image.open(blank_file)
+        .convert("RGB")
+        .resize(target_size, Image.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
+
+  zip_buffer = io.BytesIO()
+  with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+    for idx, p_file in enumerate(pressed_files):
+      st.divider()
+      pressed_arr = np.array(
+          Image.open(p_file)
+          .convert("RGB")
+          .resize(target_size, Image.Resampling.LANCZOS),
+          dtype=np.uint8,
+      )
+
+      if user_blank_arr is not None:
+        blank_arr = user_blank_arr
+        blank_label = f"Custom: {blank_file.name}"
+      else:
+        matched_name, blank_arr, sim_pct = find_best_matching_blank(
+            pressed_arr, bg_library
+        )
+        blank_label = f"Auto-Matched: {matched_name} ({sim_pct:.1f}% match)"
+
+      st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
+      st.caption(f"Reference Background: **{blank_label}**")
+
+      # Exact Colab cell [17] lighting normalization (no pre-warp before TouchNet)
+      norm_press = match_dataset_lighting_arr(pressed_arr, db_blank_path)
+      norm_blank = match_dataset_lighting_arr(blank_arr, db_blank_path)
+      Image.fromarray(norm_press).save(f"norm_press_{idx}.png")
+      Image.fromarray(norm_blank).save(f"norm_blank_{idx}.png")
+
+      depth = p3d.get_depthmap(
+          pretrained,
+          f"norm_press_{idx}.png",
+          f"norm_blank_{idx}.png",
+          device,
+      )
+      yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
+      stem = os.path.splitext(p_file.name)[0].replace(" ", "_")
+
+      tab1, tab2, tab3, tab4 = st.tabs([
+          "1. Original Photo, Depth & 3D Surface",
+          "2. Noise-Isolated Depth (mm)",
+          "3. Emulated Event Frame (4-Panel)",
+          "4. RGB Diagnostic",
+      ])
+
+      with tab1:
+        cx, cy = get_centroid(depth)
+        fig1 = plt.figure(figsize=(16, 4.8))
+        ax0 = fig1.add_subplot(1, 3, 1)
+        ax0.imshow(pressed_arr)
+        ax0.set_title(f"Original Sensor Photo\n({p_file.name})")
+        ax0.axis("off")
+
+        ax1 = fig1.add_subplot(1, 3, 2)
+        im1 = ax1.imshow(depth, cmap=cmap_choice)
+        ax1.plot([cx - 15, cx + 15], [cy, cy], color="white", linewidth=2)
+        ax1.plot([cx, cx], [cy - 15, cy + 15], color="white", linewidth=2)
+        ax1.set_title(
+            f"2D Depth Map\nCentroid: ({cx} px, {cy} px) | Depth:"
+            f" {depth[cy, cx]:.2f} px"
+        )
+        ax1.axis("off")
+        fig1.colorbar(im1, ax=ax1, label="Depth (pixels)", shrink=0.7)
+
+        ax2 = fig1.add_subplot(1, 3, 3, projection="3d")
+        surf1 = ax2.plot_surface(
+            xx, yy, depth, cmap=cmap_choice, edgecolor="none"
+        )
+        ax2.set_title("3D Contact Surface")
+        ax2.set_xlabel("X (px)")
+        ax2.set_ylabel("Y (px)")
+        ax2.set_zlabel("Depth (px)")
+        fig1.colorbar(surf1, ax=ax2, label="Depth (pixels)", shrink=0.5)
+
+        plt.tight_layout()
+        st.pyplot(fig1)
+        buf1 = io.BytesIO()
+        fig1.savefig(buf1, format="png", dpi=150, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_raw_3d.png", buf1.getvalue())
+        plt.close(fig1)
+
+      with tab2:
+        # Exact Colab cell [20] noise isolation (0.30 threshold)
+        depth_mm = depth / px_per_mm
+        noise_floor_mm = depth_mm.max() * 0.30
+        contact_mask = (depth_mm > noise_floor_mm).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        cleaned_mask = cv2.morphologyEx(contact_mask, cv2.MORPH_OPEN, kernel)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cleaned_mask
+        )
+        if num_labels > 1:
+          largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+          cleaned_mask = np.where(labels == largest_label, 255, 0).astype(
+              np.uint8
+          )
+        isolated_mm = np.where(cleaned_mask > 0, depth_mm, 0.0)
+        icx, icy = get_centroid(cleaned_mask, is_mask=True)
+
+        fig2 = plt.figure(figsize=(14, 5))
+        ax1 = fig2.add_subplot(1, 2, 1)
+        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
+        ax1.plot(
+            [icx - 15, icx + 15],
+            [icy, icy],
+            color="white",
+            linewidth=2,
+            label="Centroid (Center of Mass)",
+        )
+        ax1.plot([icx, icx], [icy - 15, icy + 15], color="white", linewidth=2)
+        ax1.set_title(
+            f"Isolated 2D Contact Area\nCenter: ({icx} px, {icy} px) | Depth:"
+            f" {isolated_mm[icy, icx]:.2f} mm"
+        )
+        ax1.axis("off")
+        ax1.legend(loc="upper right")
+        fig2.colorbar(im2, ax=ax1, label="Depth (mm)", shrink=0.7)
+
+        ax2 = fig2.add_subplot(1, 2, 2, projection="3d")
+        surf2 = ax2.plot_surface(
+            xx, yy, isolated_mm, cmap=cmap_choice, edgecolor="none"
+        )
+        ax2.set_title("Isolated 3D Probing Profile")
+        ax2.set_xlabel("X (px)")
+        ax2.set_ylabel("Y (px)")
+        ax2.set_zlabel("Depth (mm)")
+        ax2.set_zlim(0, max(0.5, float(isolated_mm.max())))
+        fig2.colorbar(surf2, ax=ax2, label="Depth (mm)", shrink=0.5)
+
+        plt.tight_layout()
+        st.pyplot(fig2)
+        buf2 = io.BytesIO()
+        fig2.savefig(buf2, format="png", dpi=150, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
+        plt.close(fig2)
+
+      with tab3:
+        log_curr, log_prev, delta_t, event_frame = compute_emulated_event_frame(
+            pressed_arr, blank_arr, c_th=c_th
+        )
+        fig3, ax = plt.subplots(1, 4, figsize=(16, 4.5))
+        ax[0].imshow(log_prev, cmap="gray")
+        ax[0].set_title(f"log(I(t - Δ))\n({blank_label})")
+        ax[0].axis("off")
+        ax[1].imshow(log_curr, cmap="gray")
+        ax[1].set_title(f"log(I(t))\n({p_file.name})")
+        ax[1].axis("off")
+        vmax = max(np.percentile(np.abs(delta_t), 99), c_th * 1.5)
+        ax[2].imshow(delta_t, cmap="gray", vmin=-vmax, vmax=vmax)
+        ax[2].set_title("δ(t) = log(I(t)) - log(I(t - Δ))")
+        ax[2].axis("off")
+        ax[3].imshow(event_frame)
+        ax[3].set_title(
+            f"Event Frame (±c_th = ±{c_th:.3f})\nBlue: ON (+), Red: OFF (-)"
+        )
+        ax[3].axis("off")
+        plt.tight_layout()
+        st.pyplot(fig3)
+        buf3 = io.BytesIO()
+        fig3.savefig(buf3, format="png", dpi=150, bbox_inches="tight")
+        zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
+        plt.close(fig3)
+
+      with tab4:
+        diff_img = cv2.absdiff(pressed_arr, blank_arr)
+        fig4, ax = plt.subplots(1, 3, figsize=(14, 4.5))
+        ax[0].imshow(pressed_arr)
+        ax[0].set_title(f"Pressed: {p_file.name}")
+        ax[0].axis("off")
+        ax[1].imshow(blank_arr)
+        ax[1].set_title(f"Matched Blank\n({blank_label})")
+        ax[1].axis("off")
+        ax[2].imshow(
+            np.clip(diff_img.astype(np.int16) * 3, 0, 255).astype(np.uint8)
+        )
+        ax[2].set_title("RGB Difference (Amplified x3)")
+        ax[2].axis("off")
+        plt.tight_layout()
+        st.pyplot(fig4)
+        plt.close(fig4)
+
+  st.sidebar.download_button(
+      label="Download All Outputs (ZIP)",
+      data=zip_buffer.getvalue(),
+      file_name="all_tactile_outputs.zip",
+      mime="application/zip",
+  )
