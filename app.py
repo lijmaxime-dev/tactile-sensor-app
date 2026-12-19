@@ -194,60 +194,34 @@ def _load_touchnet_safe(device: str):
   raise RuntimeError("Could not initialize TouchNet.")
 
 
-def _collect_reference_blanks(
-    db_blank_path: str, fallback_blank: str, ds
+def _build_base_blanks(
+    db_blank_path: str, fallback_blank: str
 ) -> dict[str, np.ndarray]:
-  """Build reference blank library matching Colab's target_size = (240, 320)."""
-  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # PIL (width, height) = (320, 240)
-  bg_library: dict[str, np.ndarray] = {}
+  """Keep only DIGIT_Official_blank.png and Fallback_blank.png as base blanks."""
+  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (320, 240)
+  base_blanks: dict[str, np.ndarray] = {}
 
-  for label, path in [
-      ("DIGIT_Official_blank.png", db_blank_path),
-      ("Fallback_blank.png", fallback_blank),
-  ]:
-    if path and os.path.exists(path):
-      try:
-        with Image.open(path) as img:
-          bg_library[label] = np.array(
-              img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-              dtype=np.uint8,
-          )
-      except Exception:
-        pass
-
-  # Pull shallowest frames from DIGIT dataset if available (mirrors Colab Section 3)
-  if ds is not None and getattr(ds, "dataset_path", None) and hasattr(ds, "data"):
-    D = ds.dataset_path
-    df = ds.data
+  if db_blank_path and os.path.exists(db_blank_path):
     try:
-      sorted_df = (
-          df.sort_values("z_mm").head(12)
-          if "z_mm" in df.columns
-          else df.iloc[:: max(1, len(df) // 12)]
-      )
-      for idx, (_, row) in enumerate(sorted_df.iterrows()):
-        p = os.path.join(D, "probe_images", str(row["img_name"]))
-        if os.path.exists(p):
-          with Image.open(p) as img:
-            bg_library[f"digit_shallow_{idx:02d}.png"] = np.array(
-                img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-                dtype=np.uint8,
-            )
+      with Image.open(db_blank_path) as img:
+        base_blanks["DIGIT_Official_blank.png"] = np.array(
+            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
     except Exception:
       pass
 
-  for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
-    if p.lower().endswith((".png", ".jpg", ".jpeg")):
-      try:
-        with Image.open(p) as img:
-          bg_library[os.path.basename(p)] = np.array(
-              img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
-              dtype=np.uint8,
-          )
-      except Exception:
-        continue
+  if fallback_blank and os.path.exists(fallback_blank):
+    try:
+      with Image.open(fallback_blank) as img:
+        base_blanks["Fallback_blank.png"] = np.array(
+            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+    except Exception:
+      pass
 
-  return bg_library
+  return base_blanks
 
 
 @st.cache_resource
@@ -290,10 +264,10 @@ def load_digit_database_and_model():
   # 3. Load TouchNet model
   pretrained = _load_touchnet_safe(device)
 
-  # 4. Build reference blank library
-  bg_library = _collect_reference_blanks(db_blank_path, fallback_blank, ds)
+  # 4. Build clean reference blank library (only DIGIT_Official_blank + Fallback_blank)
+  base_blanks = _build_base_blanks(db_blank_path, fallback_blank)
 
-  return device, pretrained, db_blank_path, db_px_per_mm, bg_library, ds
+  return device, pretrained, db_blank_path, db_px_per_mm, base_blanks
 
 
 def _prepare_sensor_image(file_or_path, out_png_path: str) -> np.ndarray:
@@ -373,7 +347,10 @@ def align_to_reference(curr_rgb: np.ndarray, prev_rgb: np.ndarray) -> np.ndarray
 
 
 def compute_emulated_event_frame(
-    curr_rgb: np.ndarray, prev_rgb: np.ndarray, c_th: float = 0.075, eps: float = 1.0
+    curr_rgb: np.ndarray,
+    prev_rgb: np.ndarray,
+    c_th: float = 0.075,
+    eps: float = 1.0,
 ):
   aligned_curr = align_to_reference(curr_rgb, prev_rgb)
   I_curr = aligned_curr.astype(np.float32).mean(axis=2)
@@ -433,8 +410,7 @@ with st.spinner("Loading TouchNet model & DIGIT calibration data..."):
       pretrained,
       db_blank_path,
       db_px_per_mm,
-      bg_library,
-      ds,
+      base_blanks,
   ) = load_digit_database_and_model()
 
 col1, col2 = st.columns(2)
@@ -449,6 +425,27 @@ with col2:
       "Choose a BLANK photo (or leave empty to auto-match / use dataset blank):",
       type=["png", "jpg", "jpeg"],
   )
+
+blank_tmp_raw = os.path.join(tempfile.gettempdir(), "colab_style_blank.png")
+norm_blank_path = os.path.join(
+    tempfile.gettempdir(), "colab_style_norm_blank.png"
+)
+
+# Build display library with ONLY:
+# 1) DIGIT_Official_blank.png
+# 2) Fallback_blank.png
+# Last) Custom uploaded blank photo (if provided)
+bg_library = dict(base_blanks)
+if blank_file is not None:
+  user_blank_arr = _prepare_sensor_image(blank_file, blank_tmp_raw)
+  match_dataset_lighting(blank_tmp_raw, db_blank_path, norm_blank_path)
+  bg_library[blank_file.name] = user_blank_arr
+  custom_blank_mode = True
+  custom_blank_label = f"Custom: {blank_file.name}"
+else:
+  user_blank_arr = None
+  custom_blank_mode = False
+  custom_blank_label = None
 
 with st.expander(
     f"View Reference Blank Library ({len(bg_library)} blanks loaded)"
@@ -474,21 +471,6 @@ with ctrl3:
   )
 
 if pressed_files:
-  blank_tmp_raw = os.path.join(tempfile.gettempdir(), "colab_style_blank.png")
-  norm_blank_path = os.path.join(
-      tempfile.gettempdir(), "colab_style_norm_blank.png"
-  )
-
-  if blank_file is not None:
-    user_blank_arr = _prepare_sensor_image(blank_file, blank_tmp_raw)
-    match_dataset_lighting(blank_tmp_raw, db_blank_path, norm_blank_path)
-    custom_blank_mode = True
-    custom_blank_label = f"Custom: {blank_file.name}"
-  else:
-    user_blank_arr = None
-    custom_blank_mode = False
-    custom_blank_label = None
-
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
     for idx, p_file in enumerate(pressed_files):
@@ -567,7 +549,8 @@ if pressed_files:
             linewidth=2,
         )
         ax1.set_title(
-            f"Predicted Depth\nCentroid: ({cx} px, {cy} px) | {my_depth[cy, cx]:.2f} px"
+            f"Predicted Depth\nCentroid: ({cx} px, {cy} px) |"
+            f" {my_depth[cy, cx]:.2f} px"
         )
         ax1.axis("off")
         fig1.colorbar(im1, ax=ax1, label="depth (pixels)", shrink=0.7)
@@ -576,7 +559,9 @@ if pressed_files:
         surf1 = ax2.plot_surface(
             xx, yy, my_depth, cmap=cmap_choice, edgecolor="none"
         )
-        ax2.set_title(f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})")
+        ax2.set_title(
+            f"Reconstructed 3D Contact Surface ({idx + 1}/{len(pressed_files)})"
+        )
         ax2.set_xlabel("X (pixels)")
         ax2.set_ylabel("Y (pixels)")
         ax2.set_zlabel("Depth (pixels)")
