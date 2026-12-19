@@ -22,6 +22,7 @@ st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
 MODEL_SIZE = (240, 320)  # (height, width) expected by py3DCal / TouchNet
 DEFAULT_PX_PER_MM = 18.0
+REPO_CUSTOM_BLANK_PATH = "./bgs/custom_blank.png"
 
 HF_BASE_URL = (
     "https://huggingface.co/chocololololololoholic/tactile-touchnet-weights/"
@@ -190,7 +191,7 @@ def _resize_array_to_hw(arr: np.ndarray, target_hw: tuple[int, int]) -> np.ndarr
 def _build_base_blanks(
     db_blank_path: str, fallback_blank: str
 ) -> dict[str, np.ndarray]:
-  """Keep DIGIT_Official_blank.png and Fallback_blank.png at native size."""
+  """Load official, preloaded repo blank, and fallback blank at native size."""
   base_blanks: dict[str, np.ndarray] = {}
   if db_blank_path and os.path.exists(db_blank_path):
     try:
@@ -199,6 +200,15 @@ def _build_base_blanks(
       )
     except Exception:
       pass
+
+  if os.path.exists(REPO_CUSTOM_BLANK_PATH):
+    try:
+      base_blanks[os.path.basename(REPO_CUSTOM_BLANK_PATH)] = (
+          _load_original_rgb(REPO_CUSTOM_BLANK_PATH)
+      )
+    except Exception:
+      pass
+
   if fallback_blank and os.path.exists(fallback_blank):
     try:
       base_blanks["Fallback_blank.png"] = _load_original_rgb(fallback_blank)
