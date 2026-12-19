@@ -12,7 +12,7 @@ import zipfile
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 import py3DCal as p3d
 from py3DCal import datasets, models
 import streamlit as st
@@ -21,7 +21,7 @@ import torch
 st.set_page_config(page_title="Vision-Based Tactile Sensor", layout="wide")
 st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
-TARGET_SIZE = (240, 320)  # (height, width) for NumPy arrays
+MODEL_INPUT_SIZE = (240, 320)  # (height, width) expected by TouchNet / py3DCal
 DEFAULT_PX_PER_MM = 18.0
 
 HF_BASE_URL = (
@@ -36,18 +36,16 @@ LOCAL_CALIB_ARCHIVE = "./data/digit_calibration_data.tar.gz"
 LOCAL_DATA_DIR = "./data"
 
 
-def _load_image_preserve_aspect(file_or_path, pil_size=(320, 240)) -> np.ndarray:
-  """Resize image to pil_size without stretching circles into ovals."""
+def _load_raw_rgb(file_or_path) -> np.ndarray:
+  """Load image as RGB at its exact original dimensions without padding."""
   with Image.open(file_or_path) as img:
-    rgb = img.convert("RGB")
-    fitted = ImageOps.pad(
-        rgb,
-        pil_size,
-        method=Image.Resampling.LANCZOS,
-        color=(0, 0, 0),
-        centering=(0.5, 0.5),
-    )
-    return np.array(fitted, dtype=np.uint8)
+    return np.array(img.convert("RGB"), dtype=np.uint8)
+
+
+def _to_model_input_arr(rgb_arr: np.ndarray) -> np.ndarray:
+  """Resize RGB array to MODEL_INPUT_SIZE (320x240) for TouchNet inference."""
+  h, w = MODEL_INPUT_SIZE
+  return cv2.resize(rgb_arr, (w, h), interpolation=cv2.INTER_AREA)
 
 
 def _download_file(url: str, dest_path: str, label: str) -> str | None:
@@ -109,7 +107,7 @@ def _ensure_fallback_blank(blank_path: str) -> str:
   if parent_dir:
     os.makedirs(parent_dir, exist_ok=True)
   if not os.path.exists(blank_path):
-    h, w = TARGET_SIZE
+    h, w = MODEL_INPUT_SIZE
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
     fallback = np.stack(
         [
@@ -249,15 +247,12 @@ def load_digit_database_and_model():
   # 3. Load TouchNet model
   pretrained = _load_touchnet_safe(device)
 
-  # 4. Build reference blank library
-  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (width, height)
+  # 4. Build reference blank library at original dimensions
   bg_library = {}
 
   if os.path.exists(db_blank_path):
     try:
-      bg_library["DIGIT_Official_blank.png"] = _load_image_preserve_aspect(
-          db_blank_path, pil_size
-      )
+      bg_library["DIGIT_Official_blank.png"] = _load_raw_rgb(db_blank_path)
     except Exception:
       pass
 
@@ -299,21 +294,31 @@ def load_digit_database_and_model():
   for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
     if p.lower().endswith((".png", ".jpg", ".jpeg")):
       try:
-        bg_library[os.path.basename(p)] = _load_image_preserve_aspect(
-            p, pil_size
-        )
+        bg_library[os.path.basename(p)] = _load_raw_rgb(p)
       except Exception:
         continue
 
   if not bg_library:
-    bg_library["Fallback_blank.png"] = _load_image_preserve_aspect(
-        fallback_blank, pil_size
-    )
+    bg_library["Fallback_blank.png"] = _load_raw_rgb(fallback_blank)
 
   return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
 
+def _resize_to_match(arr: np.ndarray, target_hw: tuple[int, int]) -> np.ndarray:
+  """Resize an image or map to exact (height, width) without padding."""
+  h, w = target_hw
+  if arr.shape[0] == h and arr.shape[1] == w:
+    return arr
+  interp = (
+      cv2.INTER_CUBIC
+      if np.issubdtype(arr.dtype, np.floating)
+      else cv2.INTER_LINEAR
+  )
+  return cv2.resize(arr, (w, h), interpolation=interp)
+
+
 def find_best_matching_blank(pressed_arr, bg_library):
+  target_hw = (pressed_arr.shape[0], pressed_arr.shape[1])
   h, w, _ = pressed_arr.shape
   border_mask = np.ones((h, w), dtype=bool)
   border_mask[int(h * 0.2) : int(h * 0.8), int(w * 0.2) : int(w * 0.8)] = False
@@ -321,13 +326,14 @@ def find_best_matching_blank(pressed_arr, bg_library):
   p_mean = pressed_arr.astype(np.float32).mean(axis=(0, 1))
   best_name, best_arr, best_score = None, None, float("inf")
   for name, cand_arr in bg_library.items():
-    c_border = cand_arr[border_mask].astype(np.float32)
-    c_mean = cand_arr.astype(np.float32).mean(axis=(0, 1))
+    aligned_cand = _resize_to_match(cand_arr, target_hw)
+    c_border = aligned_cand[border_mask].astype(np.float32)
+    c_mean = aligned_cand.astype(np.float32).mean(axis=(0, 1))
     score = np.mean((p_border - c_border) ** 2) + 0.5 * np.mean(
         (p_mean - c_mean) ** 2
     )
     if score < best_score:
-      best_score, best_name, best_arr = score, name, cand_arr
+      best_score, best_name, best_arr = score, name, aligned_cand
   rmse = np.sqrt(best_score)
   similarity_pct = max(0.0, min(100.0, 100.0 * (1.0 - rmse / 128.0)))
   return best_name, best_arr, similarity_pct
@@ -336,7 +342,12 @@ def find_best_matching_blank(pressed_arr, bg_library):
 def match_dataset_lighting_arr(img_arr, ref_blank_path):
   img = img_arr.astype(np.float32)
   if ref_blank_path and os.path.exists(ref_blank_path):
-    ref = np.array(Image.open(ref_blank_path).convert("RGB"), dtype=np.float32)
+    ref_raw = np.array(
+        Image.open(ref_blank_path).convert("RGB"), dtype=np.float32
+    )
+    ref = cv2.resize(
+        ref_raw, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR
+    )
   else:
     ref = img.copy()
   matched = np.zeros_like(img)
@@ -368,9 +379,10 @@ def align_to_reference(curr_rgb, prev_rgb):
 
 
 def compute_emulated_event_frame(curr_rgb, prev_rgb, c_th=0.075, eps=1.0):
-  aligned_curr = align_to_reference(curr_rgb, prev_rgb)
+  prev_matched = _resize_to_match(prev_rgb, (curr_rgb.shape[0], curr_rgb.shape[1]))
+  aligned_curr = align_to_reference(curr_rgb, prev_matched)
   I_curr = aligned_curr.astype(np.float32).mean(axis=2)
-  I_prev = prev_rgb.astype(np.float32).mean(axis=2)
+  I_prev = prev_matched.astype(np.float32).mean(axis=2)
   log_I_curr = np.log(I_curr + eps)
   log_I_prev = np.log(I_prev + eps)
   delta_t = log_I_curr - log_I_prev
@@ -396,7 +408,9 @@ def get_centroid(mask_or_depth, is_mask=False):
   return int(cx), int(cy)
 
 
-def run_depthmap(model, press_path: str, blank_path: str, device: str):
+def run_depthmap(
+    model, press_path: str, blank_path: str, device: str, out_hw: tuple[int, int]
+):
   call_attempts = [
       lambda: p3d.get_depthmap(model, press_path, blank_path, device),
       lambda: p3d.get_depthmap(
@@ -405,20 +419,23 @@ def run_depthmap(model, press_path: str, blank_path: str, device: str):
       lambda: p3d.get_depthmap(model=model, image_path=press_path),
   ]
   last_err = None
+  arr = None
   for fn in call_attempts:
     try:
       result = fn()
       if isinstance(result, torch.Tensor):
         result = result.detach().cpu().numpy()
-      arr = np.squeeze(np.asarray(result, dtype=np.float32))
-      if arr.ndim == 2:
-        # Smooth out tiny pixel-level noise so the contact bump is cleaner
-        return cv2.GaussianBlur(arr, (5, 5), 0)
+      candidate = np.squeeze(np.asarray(result, dtype=np.float32))
+      if candidate.ndim == 2:
+        arr = cv2.GaussianBlur(candidate, (5, 5), 0)
+        break
     except TypeError as err:
       last_err = err
-  if last_err is not None:
-    raise last_err
-  return np.zeros(TARGET_SIZE, dtype=np.float32)
+  if arr is None:
+    if last_err is not None:
+      raise last_err
+    arr = np.zeros(MODEL_INPUT_SIZE, dtype=np.float32)
+  return _resize_to_match(arr, out_hw)
 
 
 with st.spinner("Loading TouchNet model & DIGIT calibration data..."):
@@ -468,19 +485,19 @@ with ctrl3:
   )
 
 if pressed_files:
-  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])
   user_blank_arr = None
   if blank_file is not None:
-    user_blank_arr = _load_image_preserve_aspect(blank_file, pil_size)
+    user_blank_arr = _load_raw_rgb(blank_file)
 
   zip_buffer = io.BytesIO()
   with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
     for idx, p_file in enumerate(pressed_files):
       st.divider()
-      pressed_arr = _load_image_preserve_aspect(p_file, pil_size)
+      pressed_arr = _load_raw_rgb(p_file)
+      orig_h, orig_w, _ = pressed_arr.shape
 
       if user_blank_arr is not None:
-        blank_arr = user_blank_arr
+        blank_arr = _resize_to_match(user_blank_arr, (orig_h, orig_w))
         blank_label = f"Custom: {blank_file.name}"
       else:
         matched_name, blank_arr, sim_pct = find_best_matching_blank(
@@ -493,13 +510,19 @@ if pressed_files:
 
       norm_press = match_dataset_lighting_arr(pressed_arr, db_blank_path)
       norm_blank = match_dataset_lighting_arr(blank_arr, db_blank_path)
+
+      press_model_arr = _to_model_input_arr(norm_press)
+      blank_model_arr = _to_model_input_arr(norm_blank)
+
       press_tmp = os.path.join(tempfile.gettempdir(), f"norm_press_{idx}.png")
       blank_tmp = os.path.join(tempfile.gettempdir(), f"norm_blank_{idx}.png")
-      Image.fromarray(norm_press).save(press_tmp)
-      Image.fromarray(norm_blank).save(blank_tmp)
+      Image.fromarray(press_model_arr).save(press_tmp)
+      Image.fromarray(blank_model_arr).save(blank_tmp)
 
-      depth = run_depthmap(pretrained, press_tmp, blank_tmp, device)
-      yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
+      depth = run_depthmap(
+          pretrained, press_tmp, blank_tmp, device, (orig_h, orig_w)
+      )
+      yy, xx = np.mgrid[0:orig_h, 0:orig_w]
       stem = os.path.splitext(p_file.name)[0].replace(" ", "_")
 
       tab1, tab2, tab3, tab4 = st.tabs([
@@ -520,7 +543,7 @@ if pressed_files:
           )
         with c2:
           fig_2d, ax1 = plt.subplots(figsize=(5, 4))
-          im1 = ax1.imshow(depth, cmap=cmap_choice)
+          im1 = ax1.imshow(depth, cmap=cmap_choice, aspect="equal")
           ax1.plot([cx - 15, cx + 15], [cy, cy], color="white", linewidth=2)
           ax1.plot([cx, cx], [cy - 15, cy + 15], color="white", linewidth=2)
           ax1.set_title(
@@ -569,7 +592,7 @@ if pressed_files:
 
         fig2 = plt.figure(figsize=(12, 4.8))
         ax1 = fig2.add_subplot(1, 2, 1)
-        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice)
+        im2 = ax1.imshow(isolated_mm, cmap=cmap_choice, aspect="equal")
         ax1.plot(
             [icx - 15, icx + 15],
             [icy, icy],
