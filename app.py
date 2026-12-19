@@ -3,7 +3,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -37,7 +36,7 @@ LOCAL_DATA_DIR = "./data"
 
 
 def _download_file(url: str, dest_path: str, label: str) -> str | None:
-  """Download a file from Hugging Face if not already saved locally."""
+  """Download a file from Hugging Face if not already present locally."""
   if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
     return dest_path
   parent = os.path.dirname(dest_path)
@@ -55,7 +54,7 @@ def _download_file(url: str, dest_path: str, label: str) -> str | None:
 
 
 def _ensure_calibration_data() -> tuple[str | None, str | None]:
-  """Download and extract digit_calibration_data.tar.gz from Hugging Face."""
+  """Download and extract calibration data from Hugging Face if needed."""
   blank_matches = glob.glob(
       os.path.join(LOCAL_DATA_DIR, "**/blank_images/blank.png"), recursive=True
   )
@@ -90,7 +89,7 @@ def _ensure_calibration_data() -> tuple[str | None, str | None]:
 
 
 def _ensure_fallback_blank(blank_path: str) -> str:
-  """Create a local fallback blank PNG if the dataset blank is unavailable."""
+  """Create a synthetic fallback blank image if no official blank exists."""
   parent_dir = os.path.dirname(blank_path)
   if parent_dir:
     os.makedirs(parent_dir, exist_ok=True)
@@ -110,7 +109,7 @@ def _ensure_fallback_blank(blank_path: str) -> str:
 
 
 def _load_digit_dataset_safe(root: str = LOCAL_DATA_DIR):
-  """Try local dataset first without hitting Zenodo."""
+  """Try local dataset without triggering external downloads."""
   try:
     return datasets.DIGIT(root=root, download=False)
   except Exception:
@@ -144,7 +143,7 @@ def _try_load_local_checkpoint(model, device: str) -> bool:
 
 
 def _load_touchnet_safe(device: str):
-  """Initialize TouchNet using Hugging Face weights (avoids Zenodo 403)."""
+  """Initialize TouchNet and load pretrained weights if available."""
   for build_fn in (
       lambda: models.TouchNet(
           load_pretrained=False,
@@ -158,32 +157,7 @@ def _load_touchnet_safe(device: str):
   ):
     try:
       model = build_fn()
-      if _try_load_local_checkpoint(model, device):
-        if hasattr(model, "to"):
-          model = model.to(device)
-        if hasattr(model, "eval"):
-          model.eval()
-        return model
-    except Exception:
-      continue
-
-  st.warning(
-      "Could not load TouchNet weights from Hugging Face. Using uninitialized"
-      " TouchNet fallback."
-  )
-  for build_fn in (
-      lambda: models.TouchNet(
-          load_pretrained=False,
-          sensor_type=p3d.SensorType.DIGIT,
-          root=LOCAL_DATA_DIR,
-      ),
-      lambda: models.TouchNet(
-          load_pretrained=False, sensor_type=p3d.SensorType.DIGIT
-      ),
-      lambda: models.TouchNet(),
-  ):
-    try:
-      model = build_fn()
+      _try_load_local_checkpoint(model, device)
       if hasattr(model, "to"):
         model = model.to(device)
       if hasattr(model, "eval"):
@@ -191,7 +165,6 @@ def _load_touchnet_safe(device: str):
       return model
     except Exception:
       continue
-
   raise RuntimeError("Could not initialize TouchNet.")
 
 
@@ -217,7 +190,7 @@ def _resize_array_to_hw(arr: np.ndarray, target_hw: tuple[int, int]) -> np.ndarr
 def _build_base_blanks(
     db_blank_path: str, fallback_blank: str
 ) -> dict[str, np.ndarray]:
-  """Keep DIGIT_Official_blank.png and Fallback_blank.png as base blanks."""
+  """Keep DIGIT_Official_blank.png and Fallback_blank.png at native size."""
   base_blanks: dict[str, np.ndarray] = {}
   if db_blank_path and os.path.exists(db_blank_path):
     try:
@@ -272,13 +245,13 @@ def load_digit_database_and_model():
   pretrained = _load_touchnet_safe(device)
   base_blanks = _build_base_blanks(db_blank_path, fallback_blank)
 
-  return device, pretrained, db_blank_path, db_px_per_mm, base_blanks, ds
+  return device, pretrained, db_blank_path, db_px_per_mm, base_blanks
 
 
 def match_dataset_lighting(
     img_arr: np.ndarray, ref_blank_path: str
 ) -> np.ndarray:
-  """Adjust per-channel RGB mean and std at img_arr's native resolution."""
+  """Match per-channel RGB mean and std at img_arr's native resolution."""
   img = img_arr.astype(np.float32)
   h, w = img.shape[:2]
   if ref_blank_path and os.path.exists(ref_blank_path):
@@ -385,15 +358,15 @@ def run_depthmap(
     device: str,
     idx: int,
 ):
-  """Run TouchNet at MODEL_SIZE (240x320) and return depth at press_arr's exact (H, W)."""
+  """Run TouchNet at MODEL_SIZE (240x320) and resize back to press_arr (H, W)."""
   orig_h, orig_w = press_arr.shape[:2]
-  press_320x240 = _resize_array_to_hw(press_arr, MODEL_SIZE)
-  blank_320x240 = _resize_array_to_hw(blank_arr, MODEL_SIZE)
+  press_model = _resize_array_to_hw(press_arr, MODEL_SIZE)
+  blank_model = _resize_array_to_hw(blank_arr, MODEL_SIZE)
 
   press_tmp = os.path.join(tempfile.gettempdir(), f"model_press_{idx}.png")
   blank_tmp = os.path.join(tempfile.gettempdir(), f"model_blank_{idx}.png")
-  Image.fromarray(press_320x240).save(press_tmp)
-  Image.fromarray(blank_320x240).save(blank_tmp)
+  Image.fromarray(press_model).save(press_tmp)
+  Image.fromarray(blank_model).save(blank_tmp)
 
   raw_depth = None
   for fn in (
@@ -421,14 +394,9 @@ def run_depthmap(
 
 
 with st.spinner("Loading TouchNet model & DIGIT calibration data..."):
-  (
-      device,
-      pretrained,
-      db_blank_path,
-      db_px_per_mm,
-      base_blanks,
-      ds,
-  ) = load_digit_database_and_model()
+  device, pretrained, db_blank_path, db_px_per_mm, base_blanks = (
+      load_digit_database_and_model()
+  )
 
 col1, col2 = st.columns(2)
 with col1:
@@ -484,9 +452,6 @@ if pressed_files:
       st.divider()
       pressed_arr = _load_original_rgb(p_file)
       orig_h, orig_w = pressed_arr.shape[:2]
-      aspect_ratio = orig_w / max(1, orig_h)
-      plot_h = 4.5
-      plot_w = max(4.5, min(9.0, plot_h * aspect_ratio))
 
       if custom_blank_mode:
         blank_arr = _resize_array_to_hw(user_blank_arr, (orig_h, orig_w))
@@ -521,9 +486,12 @@ if pressed_files:
 
       with tab1:
         st.markdown(f"**Original Photo ({orig_w} × {orig_h} px)**")
-        st.image(pressed_arr, use_container_width=False)
+        st.image(pressed_arr, width=orig_w)
 
-        fig_2d, ax1 = plt.subplots(figsize=(plot_w + 1.2, plot_h))
+        fig_2d, ax1 = plt.subplots(
+            figsize=(orig_w / 100.0, orig_h / 100.0), dpi=100
+        )
+        fig_2d.subplots_adjust(left=0, right=0.86, top=0.9, bottom=0)
         im1 = ax1.imshow(my_depth, cmap=cmap_choice, aspect="equal")
         cross_size = max(8, int(min(orig_h, orig_w) * 0.05))
         ax1.plot(
@@ -539,13 +507,12 @@ if pressed_files:
             linewidth=2,
         )
         ax1.set_title(
-            f"Predicted Depth Map ({orig_w}×{orig_h} px)\nCentroid: ({cx} px,"
-            f" {cy} px) | {my_depth[cy, cx]:.2f} px"
+            f"Depth ({cx},{cy}) {my_depth[cy, cx]:.1f}px", fontsize=8
         )
         ax1.axis("off")
-        fig_2d.colorbar(im1, ax=ax1, label="depth (pixels)", shrink=0.75)
-        plt.tight_layout()
-        st.pyplot(fig_2d, use_container_width=False)
+        cbar_ax = fig_2d.add_axes([0.88, 0.05, 0.04, 0.8])
+        fig_2d.colorbar(im1, cax=cbar_ax)
+        st.pyplot(fig_2d, width=orig_w)
         plt.close(fig_2d)
 
         fig_3d = plt.figure(figsize=(7.5, 5.5))
@@ -569,7 +536,7 @@ if pressed_files:
         ax2.set_zlabel("Depth (pixels)")
         fig_3d.colorbar(surf1, ax=ax2, label="Depth Scale", shrink=0.6)
         plt.tight_layout()
-        st.pyplot(fig_3d, use_container_width=False)
+        st.pyplot(fig_3d, use_container_width=True)
         buf1 = io.BytesIO()
         fig_3d.savefig(buf1, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_depth_3d.png", buf1.getvalue())
@@ -635,7 +602,7 @@ if pressed_files:
             y=0.98,
         )
         plt.tight_layout()
-        st.pyplot(fig2, use_container_width=False)
+        st.pyplot(fig2, use_container_width=True)
         buf2 = io.BytesIO()
         fig2.savefig(buf2, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_isolated_mm.png", buf2.getvalue())
@@ -668,7 +635,7 @@ if pressed_files:
             y=1.02,
         )
         plt.tight_layout()
-        st.pyplot(fig3, use_container_width=False)
+        st.pyplot(fig3, use_container_width=True)
         buf3 = io.BytesIO()
         fig3.savefig(buf3, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_event_4panel.png", buf3.getvalue())
@@ -690,7 +657,7 @@ if pressed_files:
         ax[2].axis("off")
         plt.suptitle(f"Diagnostic: {p_file.name}", fontsize=13)
         plt.tight_layout()
-        st.pyplot(fig4, use_container_width=False)
+        st.pyplot(fig4, use_container_width=True)
         buf4 = io.BytesIO()
         fig4.savefig(buf4, format="png", dpi=200, bbox_inches="tight")
         zf.writestr(f"{idx+1:02d}_{stem}_diagnostic.png", buf4.getvalue())
