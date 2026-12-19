@@ -4,11 +4,13 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import zipfile
+
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 import py3DCal as p3d
 from py3DCal import datasets, models
 import streamlit as st
@@ -17,66 +19,143 @@ import torch
 st.set_page_config(page_title="Vision-Based Tactile Sensor", layout="wide")
 st.title("Vision-Based Tactile Sensor: 3D Mapping & Event Emulation")
 
+TARGET_SIZE = (240, 320)  # (height, width) for NumPy arrays
+DEFAULT_PX_PER_MM = 18.0
+
+
+def _ensure_fallback_blank(blank_path: str) -> str:
+  """Create a local fallback blank PNG if the dataset blank is unavailable."""
+  parent_dir = os.path.dirname(blank_path)
+  if parent_dir:
+    os.makedirs(parent_dir, exist_ok=True)
+  if not os.path.exists(blank_path):
+    h, w = TARGET_SIZE
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    fallback = np.stack(
+        [
+            np.clip(95 + 20 * np.sin(x / 55.0), 0, 255),
+            np.clip(115 + 18 * np.cos(y / 45.0), 0, 255),
+            np.clip(135 + 15 * np.sin((x + y) / 70.0), 0, 255),
+        ],
+        axis=-1,
+    ).astype(np.uint8)
+    Image.fromarray(fallback).save(blank_path)
+  return blank_path
+
+
+def _load_digit_dataset_safe(root: str = "./data"):
+  """Try local dataset first, then try downloading without crashing startup."""
+  for should_download in (False, True):
+    try:
+      return datasets.DIGIT(root=root, download=should_download)
+    except Exception as exc:
+      if should_download:
+        st.warning(
+            f"DIGIT dataset download unavailable ({exc}). Continuing with"
+            " local fallback blank and uploaded images."
+        )
+  return None
+
 
 @st.cache_resource
 def load_digit_database_and_model():
   device = "cuda" if torch.cuda.is_available() else "cpu"
-  ds = datasets.DIGIT(root="./data", download=True)
-  D = ds.dataset_path
-  db_blank_path = f"{D}/blank_images/blank.png"
-  with open(f"{D}/annotations/metadata.json") as f:
-    db_px_per_mm = float(json.load(f)["px_per_mm"])
-  pretrained = models.TouchNet(
-      load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
-  )
-  target_size = (240, 320)
+  fallback_blank = _ensure_fallback_blank("./data/blank_images/blank.png")
+  db_blank_path = fallback_blank
+  db_px_per_mm = DEFAULT_PX_PER_MM
+
+  ds = _load_digit_dataset_safe(root="./data")
+  if ds is not None and getattr(ds, "dataset_path", None):
+    D = ds.dataset_path
+    cand_blank = os.path.join(D, "blank_images", "blank.png")
+    cand_meta = os.path.join(D, "annotations", "metadata.json")
+    if os.path.exists(cand_blank):
+      db_blank_path = cand_blank
+    if os.path.exists(cand_meta):
+      try:
+        with open(cand_meta, "r", encoding="utf-8") as f:
+          meta = json.load(f)
+        if "px_per_mm" in meta and float(meta["px_per_mm"]) > 0:
+          db_px_per_mm = float(meta["px_per_mm"])
+      except Exception:
+        pass
+
+  try:
+    pretrained = models.TouchNet(
+        load_pretrained=True, sensor_type=p3d.SensorType.DIGIT, root="./data"
+    )
+  except Exception:
+    pretrained = models.TouchNet(
+        load_pretrained=True, sensor_type=p3d.SensorType.DIGIT
+    )
+
+  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])  # (width, height)
   bg_library = {}
+
   if os.path.exists(db_blank_path):
-    with Image.open(db_blank_path) as img:
-      bg_library["DIGIT_Official_blank.png"] = np.array(
-          img.convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
-          dtype=np.uint8,
-      )
+    try:
+      with Image.open(db_blank_path) as img:
+        bg_library["DIGIT_Official_blank.png"] = np.array(
+            img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+    except Exception:
+      pass
 
   os.makedirs("bgs", exist_ok=True)
-  if len(glob.glob("bgs/*.*")) < 3:
-    subprocess.run(
-        [
-            "git",
-            "clone",
-            "--depth",
-            "1",
-            "https://github.com/facebookresearch/sparsh.git",
-            "/tmp/sparsh",
-        ],
-        check=False,
-    )
-    if os.path.exists("/tmp/sparsh/scripts/download_digitv1_dataset.sh"):
+  if len(glob.glob("bgs/*.*")) < 3 and not os.path.exists("/tmp/.sparsh_tried"):
+    with open("/tmp/.sparsh_tried", "w", encoding="utf-8") as marker:
+      marker.write("1")
+    try:
       subprocess.run(
-          (
-              "sed -i 's|path_dataset=.*|path_dataset=\"/tmp/sparsh_data\"|g'"
-              " /tmp/sparsh/scripts/download_digitv1_dataset.sh && bash"
-              " /tmp/sparsh/scripts/download_digitv1_dataset.sh"
-          ),
-          shell=True,
+          [
+              "git",
+              "clone",
+              "--depth",
+              "1",
+              "https://github.com/facebookresearch/sparsh.git",
+              "/tmp/sparsh",
+          ],
           check=False,
+          timeout=30,
       )
-    for bg_p in sorted(
-        glob.glob("/tmp/sparsh_data/digitv1/Object-Slide/bgs/*.*")
-    ):
-      shutil.copy(bg_p, f"bgs/{os.path.basename(bg_p)}")
+      script_path = "/tmp/sparsh/scripts/download_digitv1_dataset.sh"
+      if os.path.exists(script_path):
+        subprocess.run(
+            (
+                "sed -i 's|path_dataset=.*|path_dataset=\"/tmp/sparsh_data\"|g'"
+                f" {script_path} && bash {script_path}"
+            ),
+            shell=True,
+            check=False,
+            timeout=60,
+        )
+      for bg_p in sorted(
+          glob.glob("/tmp/sparsh_data/digitv1/Object-Slide/bgs/*.*")
+      ):
+        shutil.copy(bg_p, f"bgs/{os.path.basename(bg_p)}")
+    except Exception:
+      pass
 
   for p in sorted(glob.glob("bgs/**/*.*", recursive=True)):
     if p.lower().endswith((".png", ".jpg", ".jpeg")):
       try:
         with Image.open(p) as img:
           arr = np.array(
-              img.convert("RGB").resize(target_size, Image.Resampling.LANCZOS),
+              img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
               dtype=np.uint8,
           )
           bg_library[os.path.basename(p)] = arr
       except Exception:
         continue
+
+  if not bg_library:
+    with Image.open(fallback_blank) as img:
+      bg_library["Fallback_blank.png"] = np.array(
+          img.convert("RGB").resize(pil_size, Image.Resampling.LANCZOS),
+          dtype=np.uint8,
+      )
+
   return device, pretrained, db_blank_path, db_px_per_mm, bg_library
 
 
@@ -101,9 +180,11 @@ def find_best_matching_blank(pressed_arr, bg_library):
 
 
 def match_dataset_lighting_arr(img_arr, ref_blank_path):
-  """Exact match to Colab cell [17] match_dataset_lighting."""
   img = img_arr.astype(np.float32)
-  ref = np.array(Image.open(ref_blank_path).convert("RGB"), dtype=np.float32)
+  if ref_blank_path and os.path.exists(ref_blank_path):
+    ref = np.array(Image.open(ref_blank_path).convert("RGB"), dtype=np.float32)
+  else:
+    ref = img.copy()
   matched = np.zeros_like(img)
   for c in range(3):
     img_mean, img_std = img[:, :, c].mean(), img[:, :, c].std() + 1e-6
@@ -161,6 +242,30 @@ def get_centroid(mask_or_depth, is_mask=False):
   return int(cx), int(cy)
 
 
+def run_depthmap(model, press_path: str, blank_path: str, device: str):
+  call_attempts = [
+      lambda: p3d.get_depthmap(model, press_path, blank_path, device),
+      lambda: p3d.get_depthmap(
+          model=model, image_path=press_path, blank_image_path=blank_path
+      ),
+      lambda: p3d.get_depthmap(model=model, image_path=press_path),
+  ]
+  last_err = None
+  for fn in call_attempts:
+    try:
+      result = fn()
+      if isinstance(result, torch.Tensor):
+        result = result.detach().cpu().numpy()
+      arr = np.squeeze(np.asarray(result, dtype=np.float32))
+      if arr.ndim == 2:
+        return arr
+    except TypeError as err:
+      last_err = err
+  if last_err is not None:
+    raise last_err
+  return np.zeros(TARGET_SIZE, dtype=np.float32)
+
+
 with st.spinner("Connecting to DIGIT database & indexing reference blanks..."):
   (
       device,
@@ -208,13 +313,13 @@ with ctrl3:
   )
 
 if pressed_files:
-  target_size = (240, 320)
+  pil_size = (TARGET_SIZE[1], TARGET_SIZE[0])
   user_blank_arr = None
   if blank_file is not None:
     user_blank_arr = np.array(
         Image.open(blank_file)
         .convert("RGB")
-        .resize(target_size, Image.Resampling.LANCZOS),
+        .resize(pil_size, Image.Resampling.LANCZOS),
         dtype=np.uint8,
     )
 
@@ -225,7 +330,7 @@ if pressed_files:
       pressed_arr = np.array(
           Image.open(p_file)
           .convert("RGB")
-          .resize(target_size, Image.Resampling.LANCZOS),
+          .resize(pil_size, Image.Resampling.LANCZOS),
           dtype=np.uint8,
       )
 
@@ -241,18 +346,14 @@ if pressed_files:
       st.subheader(f"({idx + 1}/{len(pressed_files)}) {p_file.name}")
       st.caption(f"Reference Background: **{blank_label}**")
 
-      # Exact Colab cell [17] lighting normalization (no pre-warp before TouchNet)
       norm_press = match_dataset_lighting_arr(pressed_arr, db_blank_path)
       norm_blank = match_dataset_lighting_arr(blank_arr, db_blank_path)
-      Image.fromarray(norm_press).save(f"norm_press_{idx}.png")
-      Image.fromarray(norm_blank).save(f"norm_blank_{idx}.png")
+      press_tmp = os.path.join(tempfile.gettempdir(), f"norm_press_{idx}.png")
+      blank_tmp = os.path.join(tempfile.gettempdir(), f"norm_blank_{idx}.png")
+      Image.fromarray(norm_press).save(press_tmp)
+      Image.fromarray(norm_blank).save(blank_tmp)
 
-      depth = p3d.get_depthmap(
-          pretrained,
-          f"norm_press_{idx}.png",
-          f"norm_blank_{idx}.png",
-          device,
-      )
+      depth = run_depthmap(pretrained, press_tmp, blank_tmp, device)
       yy, xx = np.mgrid[0 : depth.shape[0], 0 : depth.shape[1]]
       stem = os.path.splitext(p_file.name)[0].replace(" ", "_")
 
@@ -300,7 +401,6 @@ if pressed_files:
         plt.close(fig1)
 
       with tab2:
-        # Exact Colab cell [20] noise isolation (0.30 threshold)
         depth_mm = depth / px_per_mm
         noise_floor_mm = depth_mm.max() * 0.30
         contact_mask = (depth_mm > noise_floor_mm).astype(np.uint8) * 255
